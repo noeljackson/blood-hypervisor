@@ -1,0 +1,58 @@
+namespace blood_hypervisor
+
+@derive(Copy)
+pub struct VirtioRng {
+    pub mmio: VirtioMmioState,
+    pub queue: VirtQueue,
+    pub fd: i32,
+}
+
+pub fn VirtioRng.open(src_path: str, irq: u32) -> VirtioRng needs { KvmShim } fails { std.os.Errno } {
+    let fd = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(src_path) ?? c"/dev/urandom"
+        KvmShim.open_disk(cpath, 1u32, 0u32)?
+    }
+    VirtioRng {
+        mmio: VirtioMmioState.new(VIRTIO_ID_RNG, irq, 0u64),
+        queue: VirtQueue.new(64u16),
+        fd,
+    }
+}
+
+pub fn VirtioRng.mmio_read(rng: VirtioRng, off: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return 0u64 }
+    let qs = [rng.queue]
+    rng.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioRng.mmio_write(
+    mut rng: VirtioRng,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [rng.queue]
+    let notify = rng.mmio.write_reg(off, val, mut qs)
+    rng.queue = qs[0u64]
+    if notify is .Some(_) {
+        let did_work = false
+        loop {
+            let .Some(head) = rng.queue.pop_avail(mem) else { break }
+            let written = 0u32
+            if rng.queue.read_desc(mem, head) is .Some(d) {
+                let dlen = d.len.to_u64()
+                if d.addr + dlen <= mem.size {
+                    let n = KvmShim.read_fd_to_guest(rng.fd, mem.base, d.addr, dlen)
+                    if n > 0i64 { written = n.to_u32() }
+                }
+            }
+            rng.queue.push_used(mem, head, written)
+            did_work = true
+        }
+        if did_work {
+            rng.mmio.raise_irq(vm_fd)
+        }
+    }
+}

@@ -46,11 +46,11 @@ pub fn VirtQueue.reset(mut q: VirtQueue) {
     q.next_used = 0u16
 }
 
-pub fn VirtQueue.pop_avail(mut q: VirtQueue, mem: GuestMem) -> Option<u16> needs { std.Unsafe, KvmShim } {
+pub fn VirtQueue.pop_avail(mut q: VirtQueue, mem: GuestMem) -> Option<u16> needs { KvmShim } {
     if !q.ready || q.size == 0u16 || q.avail_gpa + 4u64 > mem.size {
         return .None
     }
-    let avail_idx = KvmShim.atomic_load_u16_acq(mem.base.byte_add(q.avail_gpa + 2u64))
+    let avail_idx = KvmShim.atomic_load_u16_acq_at(mem.base, q.avail_gpa + 2u64)
     if avail_idx == q.next_avail {
         return .None
     }
@@ -59,29 +59,29 @@ pub fn VirtQueue.pop_avail(mut q: VirtQueue, mem: GuestMem) -> Option<u16> needs
     if entry_gpa + 2u64 > mem.size {
         return .None
     }
-    let head = KvmShim.atomic_load_u16_acq(mem.base.byte_add(entry_gpa))
+    let head = KvmShim.atomic_load_u16_acq_at(mem.base, entry_gpa)
     q.next_avail = (q.next_avail.to_u32() + 1u32).to_u16()
     .Some(head)
 }
 
-pub fn VirtQueue.read_desc(q: VirtQueue, mem: GuestMem, idx: u16) -> Option<VirtDesc> needs { std.Unsafe, KvmShim } {
+pub fn VirtQueue.read_desc(q: VirtQueue, mem: GuestMem, idx: u16) -> Option<VirtDesc> needs { KvmShim } {
     if idx >= q.size { return .None }
     let gpa = q.desc_gpa + idx.to_u64() * 16u64
     if gpa + 16u64 > mem.size { return .None }
-    let addr = KvmShim.atomic_load_u64_acq(mem.base.byte_add(gpa + 0u64))
-    let len = KvmShim.atomic_load_u32_acq(mem.base.byte_add(gpa + 8u64))
-    let flags = KvmShim.atomic_load_u16_acq(mem.base.byte_add(gpa + 12u64))
-    let next = KvmShim.atomic_load_u16_acq(mem.base.byte_add(gpa + 14u64))
+    let addr = KvmShim.atomic_load_u64_acq_at(mem.base, gpa + 0u64)
+    let len = KvmShim.atomic_load_u32_acq_at(mem.base, gpa + 8u64)
+    let flags = KvmShim.atomic_load_u16_acq_at(mem.base, gpa + 12u64)
+    let next = KvmShim.atomic_load_u16_acq_at(mem.base, gpa + 14u64)
     .Some(VirtDesc { addr, len, flags, next })
 }
 
-pub fn VirtQueue.push_used(mut q: VirtQueue, mem: GuestMem, head: u16, bytes_written: u32) needs { std.Unsafe, KvmShim } {
+pub fn VirtQueue.push_used(mut q: VirtQueue, mem: GuestMem, head: u16, bytes_written: u32) needs { KvmShim } {
     if !q.ready || q.size == 0u16 { return }
     let slot = (q.next_used % q.size).to_u64()
     let elem_gpa = q.used_gpa + 4u64 + slot * 8u64
     if elem_gpa + 8u64 > mem.size { return }
-    KvmShim.atomic_store_u32_rel(mem.base.byte_add(elem_gpa + 0u64), head.to_u32())
-    KvmShim.atomic_store_u32_rel(mem.base.byte_add(elem_gpa + 4u64), bytes_written)
+    KvmShim.atomic_store_u32_rel_at(mem.base, elem_gpa + 0u64, head.to_u32())
+    KvmShim.atomic_store_u32_rel_at(mem.base, elem_gpa + 4u64, bytes_written)
     q.next_used = (q.next_used.to_u32() + 1u32).to_u16()
-    KvmShim.atomic_store_u16_rel(mem.base.byte_add(q.used_gpa + 2u64), q.next_used)
+    KvmShim.atomic_store_u16_rel_at(mem.base, q.used_gpa + 2u64, q.next_used)
 }

@@ -1,0 +1,208 @@
+namespace blood_hypervisor
+
+const VIRTIO_BLK_F_RO: u64    = 1u64 << 5u64
+const VIRTIO_BLK_F_FLUSH: u64 = 1u64 << 9u64
+
+const VIRTIO_BLK_T_IN: u32     = 0u32
+const VIRTIO_BLK_T_OUT: u32    = 1u32
+const VIRTIO_BLK_T_FLUSH: u32  = 4u32
+const VIRTIO_BLK_T_GET_ID: u32 = 8u32
+
+const VIRTIO_BLK_S_OK: u8     = 0u8
+const VIRTIO_BLK_S_IOERR: u8  = 1u8
+const VIRTIO_BLK_S_UNSUPP: u8 = 2u8
+
+pub struct DiskSpec {
+    pub path: str,
+    pub id: str,
+    pub serial: str,
+    pub readonly: bool,
+    pub direct: bool,
+}
+
+pub struct VirtioBlk {
+    pub mmio: VirtioMmioState,
+    pub queue: VirtQueue,
+    pub fd: i32,
+    pub num_sectors: u64,
+    pub readonly: bool,
+    pub id: str,
+    pub serial: str,
+    pub path: str,
+}
+
+pub fn VirtioBlk.open(spec: DiskSpec, irq: u32) -> VirtioBlk needs { KvmShim } fails { std.os.Errno } {
+    let ro_flag = if spec.readonly { 1u32 } else { 0u32 }
+    let dir_flag = if spec.direct { 1u32 } else { 0u32 }
+    let fd = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(spec.path) ?? c""
+        KvmShim.open_disk(cpath, ro_flag, dir_flag)?
+    }
+    let fsize = KvmShim.file_size(fd)
+    let sectors = if fsize > 0i64 { fsize.to_u64() / 512u64 } else { 0u64 }
+    let feats = VIRTIO_BLK_F_FLUSH | (if spec.readonly { VIRTIO_BLK_F_RO } else { 0u64 })
+    VirtioBlk {
+        mmio: VirtioMmioState.new(VIRTIO_ID_BLK, irq, feats),
+        queue: VirtQueue.new(256u16),
+        fd,
+        num_sectors: sectors,
+        readonly: spec.readonly,
+        id: spec.id.clone(),
+        serial: spec.serial.clone(),
+        path: spec.path.clone(),
+    }
+}
+
+pub fn VirtioBlk.read_config(blk: VirtioBlk, off: u64, len: u64) -> u64 {
+    // Config space byte 0..7 = capacity (u64 LE in 512B sectors)
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let b: u64 = if pos < 8u64 {
+            (blk.num_sectors >> (pos * 8u64)) & 0xffu64
+        } else {
+            0u64
+        }
+        val = val | (b << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioBlk.mmio_read(blk: VirtioBlk, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return blk.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [blk.queue]
+    blk.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioBlk.mmio_write(
+    mut blk: VirtioBlk,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [blk.queue]
+    let notify = blk.mmio.write_reg(off, val, mut qs)
+    blk.queue = qs[0u64]
+    if notify is .Some(_) {
+        blk.process_queue(vm_fd, mem)
+    }
+}
+
+priv fn VirtioBlk.process_queue(mut blk: VirtioBlk, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did_work = false
+    loop {
+        let .Some(head) = blk.queue.pop_avail(mem) else { break }
+        let written = blk.handle_request(mem, head)
+        blk.queue.push_used(mem, head, written)
+        did_work = true
+    }
+    if did_work {
+        blk.mmio.raise_irq(vm_fd)
+    }
+}
+
+priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u32 needs { KvmShim } {
+    let .Some(hdr_desc) = blk.queue.read_desc(mem, head) else { return 0u32 }
+    if hdr_desc.len < 16u32 || hdr_desc.addr + 16u64 > mem.size {
+        return 0u32
+    }
+    let req_type = KvmShim.ptr_read_u32_le(mem.base, hdr_desc.addr + 0u64)
+    let sector = KvmShim.ptr_read_u64_le(mem.base, hdr_desc.addr + 8u64)
+
+    // Collect remaining descriptors in the chain; last descriptor is the 1-byte status
+    let descs: Vec<VirtDesc> = Vec.new()
+    let cur = hdr_desc
+    let steps = 0u32
+    while (cur.flags & VRING_DESC_F_NEXT) != 0u16 && steps < 256u32 {
+        let .Some(nxt) = blk.queue.read_desc(mem, cur.next) else { break }
+        descs.push(nxt)
+        cur = nxt
+        steps += 1u32
+    }
+    if descs.len() == 0u64 { return 0u32 }
+
+    let status_desc = descs[descs.len() - 1u64]
+    let data_count = descs.len() - 1u64
+    let status = VIRTIO_BLK_S_OK
+    let bytes_written = 1u32 // status byte
+
+    if req_type == VIRTIO_BLK_T_IN {
+        let file_off = sector * 512u64
+        let i = 0u64
+        while i < data_count {
+            let d = descs[i]
+            let dlen = d.len.to_u64()
+            if d.addr + dlen > mem.size {
+                status = VIRTIO_BLK_S_IOERR
+                break
+            }
+            let n = KvmShim.pread_to_guest(blk.fd, mem.base, d.addr, dlen, file_off)
+            if n < 0i64 {
+                status = VIRTIO_BLK_S_IOERR
+                break
+            }
+            file_off += dlen
+            bytes_written += d.len
+            i += 1u64
+        }
+    } else if req_type == VIRTIO_BLK_T_OUT {
+        if blk.readonly {
+            status = VIRTIO_BLK_S_IOERR
+        } else {
+            let file_off = sector * 512u64
+            let i = 0u64
+            while i < data_count {
+                let d = descs[i]
+                let dlen = d.len.to_u64()
+                if d.addr + dlen > mem.size {
+                    status = VIRTIO_BLK_S_IOERR
+                    break
+                }
+                let n = KvmShim.pwrite_from_guest(blk.fd, mem.base, d.addr, dlen, file_off)
+                if n < 0i64 {
+                    status = VIRTIO_BLK_S_IOERR
+                    break
+                }
+                file_off += dlen
+                i += 1u64
+            }
+        }
+    } else if req_type == VIRTIO_BLK_T_FLUSH {
+        if !blk.readonly {
+            if KvmShim.fdatasync(blk.fd) < 0i32 {
+                status = VIRTIO_BLK_S_IOERR
+            }
+        }
+    } else if req_type == VIRTIO_BLK_T_GET_ID {
+        if data_count > 0u64 {
+            let d = descs[0u64]
+            let sbytes = std.bytes.of_str(blk.serial)
+            let max_len = if d.len.to_u64() < 20u64 { d.len.to_u64() } else { 20u64 }
+            let copy_len = if sbytes.len() < max_len { sbytes.len() } else { max_len }
+            if d.addr + max_len <= mem.size {
+                let j = 0u64
+                while j < max_len {
+                    let b = if j < copy_len { sbytes[j] } else { 0u8 }
+                    KvmShim.ptr_write_u8(mem.base, d.addr + j, b)
+                    j += 1u64
+                }
+                bytes_written += max_len.to_u32()
+            } else {
+                status = VIRTIO_BLK_S_IOERR
+            }
+        }
+    } else {
+        status = VIRTIO_BLK_S_UNSUPP
+    }
+
+    if status_desc.addr < mem.size {
+        KvmShim.ptr_write_u8(mem.base, status_desc.addr, status)
+    }
+    bytes_written
+}

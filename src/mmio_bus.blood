@@ -1,0 +1,85 @@
+namespace blood_hypervisor
+
+pub struct MmioBus {
+    pub disks: Vec<VirtioBlk>,
+    pub rng: Option<VirtioRng>,
+}
+
+pub fn MmioBus.new() -> MmioBus {
+    MmioBus {
+        disks: Vec.new(),
+        rng: .None,
+    }
+}
+
+pub fn MmioBus.total_slots(bus: MmioBus) -> u64 {
+    bus.disks.len() + (if bus.rng is .Some(_) { 1u64 } else { 0u64 })
+}
+
+priv fn u64_to_hex(val: u64) -> str {
+    let digits = "0123456789abcdef"
+    if val == 0u64 { return "0" }
+    let buf: Vec<u8> = Vec.new()
+    let v = val
+    while v > 0u64 {
+        let nibble = (v & 0xfu64)
+        buf.push(digits.byte(nibble))
+        v = v >> 4u64
+    }
+    let out: Vec<u8> = Vec.new()
+    let i = buf.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(buf[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn MmioBus.cmdline_suffix(bus: MmioBus) -> str {
+    let out = ""
+    let slot = 0u64
+    let total = bus.total_slots()
+    while slot < total {
+        let gpa = VIRTIO_MMIO_BASE_GPA + slot * VIRTIO_MMIO_STRIDE
+        let irq = VIRTIO_MMIO_BASE_IRQ + slot.to_u32()
+        out = "$out virtio_mmio.device=4K@0x${u64_to_hex(gpa)}:$irq"
+        slot += 1u64
+    }
+    out
+}
+
+pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> {
+    if gpa < VIRTIO_MMIO_BASE_GPA { return .None }
+    let rel = gpa - VIRTIO_MMIO_BASE_GPA
+    let slot = rel / VIRTIO_MMIO_STRIDE
+    let off = rel % VIRTIO_MMIO_STRIDE
+    if slot < bus.disks.len() {
+        return .Some(bus.disks[slot].mmio_read(off, len))
+    }
+    if slot == bus.disks.len() {
+        if bus.rng is .Some(rng) {
+            return .Some(rng.mmio_read(off))
+        }
+    }
+    .None
+}
+
+pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u64, val: u32) -> bool needs { KvmShim } {
+    if gpa < VIRTIO_MMIO_BASE_GPA { return false }
+    let rel = gpa - VIRTIO_MMIO_BASE_GPA
+    let slot = rel / VIRTIO_MMIO_STRIDE
+    let off = rel % VIRTIO_MMIO_STRIDE
+    if slot < bus.disks.len() {
+        bus.disks[slot].mmio_write(vm_fd, mem, off, val)
+        return true
+    }
+    if slot == bus.disks.len() {
+        if bus.rng is .Some(rng) {
+            let r = rng
+            r.mmio_write(vm_fd, mem, off, val)
+            bus.rng = .Some(r)
+            return true
+        }
+    }
+    false
+}

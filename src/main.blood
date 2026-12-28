@@ -7,25 +7,46 @@ struct CliConfig {
     vcpus: u32,
     memory_mib: u64,
     serial_enabled: bool,
+    disks: Vec<DiskSpec>,
+    rng_src: Option<str>,
 }
 
-priv fn parse_kv_u64(spec: str, key: str) -> Option<u64> {
+priv fn parse_kv_str(spec: str, key: str) -> Option<str> {
     let prefix = "$key="
     for part in std.text.split_views(spec, ",") {
         if part.starts_with(prefix) {
-            let val_str = part[prefix.len() .. part.len()]
-            // Strip trailing M/G suffix if present
-            if val_str.ends_with("M") || val_str.ends_with("m") {
-                return (try std.num.parse_u64(val_str[0u64 .. val_str.len() - 1u64])).ok()
-            } else if val_str.ends_with("G") || val_str.ends_with("g") {
-                if (try std.num.parse_u64(val_str[0u64 .. val_str.len() - 1u64])).ok() is .Some(g) {
-                    return .Some(g * 1024u64)
-                }
-            }
-            return (try std.num.parse_u64(val_str)).ok()
+            return .Some(part[prefix.len() .. part.len()].clone())
         }
     }
     .None
+}
+
+priv fn parse_kv_bool(spec: str, key: str, default_val: bool) -> bool {
+    match parse_kv_str(spec, key) {
+        .Some(v) => v == "on" || v == "true" || v == "1",
+        .None => default_val,
+    }
+}
+
+priv fn parse_kv_u64(spec: str, key: str) -> Option<u64> {
+    let .Some(val_str) = parse_kv_str(spec, key) else { return .None }
+    if val_str.ends_with("M") || val_str.ends_with("m") {
+        return (try std.num.parse_u64(val_str[0u64 .. val_str.len() - 1u64])).ok()
+    } else if val_str.ends_with("G") || val_str.ends_with("g") {
+        if (try std.num.parse_u64(val_str[0u64 .. val_str.len() - 1u64])).ok() is .Some(g) {
+            return .Some(g * 1024u64)
+        }
+    }
+    (try std.num.parse_u64(val_str)).ok()
+}
+
+priv fn parse_disk_spec(spec: str, idx: u64) -> Option<DiskSpec> {
+    let .Some(path) = parse_kv_str(spec, "path") else { return .None }
+    let id = parse_kv_str(spec, "id") ?? "disk$idx"
+    let serial = parse_kv_str(spec, "serial") ?? id.clone()
+    let readonly = parse_kv_bool(spec, "readonly", false)
+    let direct = parse_kv_bool(spec, "direct", false)
+    .Some(DiskSpec { path, id, serial, readonly, direct })
 }
 
 priv fn parse_args(args: [str]) -> Option<CliConfig> {
@@ -35,6 +56,8 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let vcpus = 1u32
     let memory_mib = 256u64
     let serial_enabled = true
+    let disks: Vec<DiskSpec> = Vec.new()
+    let rng_src: Option<str> = .None
 
     let i = 0u64
     while i < args.len() {
@@ -60,6 +83,15 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
         } else if flag == "--memory-mib" && i + 1u64 < args.len() {
             memory_mib = std.num.parse_u64(args[i + 1u64]) ?? 256u64
             i += 2u64
+        } else if flag == "--disk" && i + 1u64 < args.len() {
+            if parse_disk_spec(args[i + 1u64], disks.len()) is .Some(ds) {
+                disks.push(move ds)
+            }
+            i += 2u64
+        } else if flag == "--rng" && i + 1u64 < args.len() {
+            let src = parse_kv_str(args[i + 1u64], "src") ?? "/dev/urandom"
+            rng_src = .Some(src)
+            i += 2u64
         } else if flag == "--serial" && i + 1u64 < args.len() {
             serial_enabled = args[i + 1u64] != "null"
             i += 2u64
@@ -69,7 +101,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     }
 
     let .Some(k) = move kernel else { return .None }
-    .Some(CliConfig { kernel: k, initramfs, cmdline, vcpus, memory_mib, serial_enabled })
+    .Some(CliConfig { kernel: k, initramfs, cmdline, vcpus, memory_mib, serial_enabled, disks, rng_src })
 }
 
 struct VcpuThreadArg {
@@ -79,11 +111,14 @@ struct VcpuThreadArg {
     num_vcpus: u32,
     entry_gpa: u64,
     mmap_size: u64,
+    guest_mem: GuestMem,
     serial: std.sync.Shared<std.sync.Mutex<Serial16550>>,
+    mmio: std.sync.Shared<std.sync.Mutex<MmioBus>>,
 }
 
 priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim } {
     defer std.sync.Shared.release_mutex(move arg.serial)
+    defer std.sync.Shared.release_mutex(move arg.mmio)
     KvmShim.vcpu_register_self(arg.vcpu_id)
 
     let vcpu_fd_res = try KvmShim.ioctl_val(arg.vm_fd, KVM_CREATE_VCPU, arg.vcpu_id.to_u64())
@@ -178,19 +213,41 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
                     j += 1u64
                 }
             }
+        } else if reason == KVM_EXIT_MMIO {
+            // kvm_run.mmio: phys_addr (+32, u64), data (+40, [u8; 8]), len (+48, u32), is_write (+52, u8)
+            let phys_addr = ptr_read_u64_le(kvm_run, 32u64)
+            let mlen = ptr_read_u32_le(kvm_run, 48u64).to_u64()
+            let is_write = ptr_read_u8(kvm_run, 52u64)
+
+            if is_write != 0u8 {
+                let val = ptr_read_u32_le(kvm_run, 40u64)
+                std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                    let _ = bus.handle_write(arg.vm_fd, arg.guest_mem, phys_addr, val)
+                }
+            } else {
+                let resp = std.sync.Shared.with_mutex(arg.mmio) { bus =>
+                    bus.handle_read(phys_addr, mlen)
+                }
+                match resp {
+                    .Some(v) => {
+                        let j = 0u64
+                        while j < mlen && j < 8u64 {
+                            ptr_write_u8(kvm_run, 40u64 + j, ((v >> (j * 8u64)) & 0xffu64).to_u8())
+                            j += 1u64
+                        }
+                    }
+                    .None => {
+                        let j = 0u64
+                        while j < mlen && j < 8u64 {
+                            ptr_write_u8(kvm_run, 40u64 + j, 0xffu8)
+                            j += 1u64
+                        }
+                    }
+                }
+            }
         } else if reason == KVM_EXIT_HLT || reason == KVM_EXIT_SHUTDOWN {
             KvmShim.request_shutdown()
             break
-        } else if reason == KVM_EXIT_MMIO {
-            let is_write = ptr_read_u8(kvm_run, 48u64)
-            if is_write == 0u8 {
-                let mlen = ptr_read_u32_le(kvm_run, 44u64).to_u64()
-                let j = 0u64
-                while j < mlen && j < 8u64 {
-                    ptr_write_u8(kvm_run, 40u64 + j, 0xffu8)
-                    j += 1u64
-                }
-            }
         } else {
             let regs = zero_regs()
             let _ = try KvmShim.ioctl_regs(vcpu_fd, KVM_GET_REGS, mut regs)
@@ -239,12 +296,28 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     }
     let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region)?
 
+    // Initialize Virtio-MMIO devices
+    let mmio_bus = MmioBus.new()
+    let d_idx = 0u64
+    while d_idx < cfg.disks.len() {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        let blk = VirtioBlk.open(cfg.disks[d_idx], irq)?
+        mmio_bus.disks.push(move blk)
+        d_idx += 1u64
+    }
+    if cfg.rng_src is .Some(rsrc) {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        let rng = VirtioRng.open(rsrc, irq)?
+        mmio_bus.rng = .Some(move rng)
+    }
+
+    let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"
     let guest_mem = GuestMem { base: ram_ptr, size: mem_size }
-    write_acpi_tables(guest_mem, cfg.vcpus)?
-    let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), cfg.cmdline)?
+    write_acpi_tables(guest_mem, cfg.vcpus, mmio_bus.total_slots().to_u32())?
+    let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), full_cmdline)?
 
     std.sys.Stdio.eprintln(
-        "[blood-hypervisor] PVH+ACPI loaded: vcpus=${cfg.vcpus} entry=${loaded.entry_gpa} ram=${cfg.memory_mib}MiB initrd=${loaded.initrd_len}B"
+        "[blood-hypervisor] Booting: vcpus=${cfg.vcpus} ram=${cfg.memory_mib}MiB disks=${mmio_bus.disks.len()} mmio_slots=${mmio_bus.total_slots()}"
     )
 
     let mmap_size = KvmShim.ioctl_val(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0u64)?.to_u64()
@@ -252,6 +325,8 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
 
     let serial_shared = std.sync.Shared.new_mutex(Serial16550.new(cfg.serial_enabled))
     defer std.sync.Shared.release_mutex(move serial_shared)
+    let mmio_shared = std.sync.Shared.new_mutex(move mmio_bus)
+    defer std.sync.Shared.release_mutex(move mmio_shared)
 
     let t0 = std.perf.now_ns()
     let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear()
@@ -265,12 +340,15 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             num_vcpus: cfg.vcpus,
             entry_gpa: loaded.entry_gpa,
             mmap_size,
+            guest_mem,
             serial: serial_shared.share(),
+            mmio: mmio_shared.share(),
         }
         match std.sys.Thread.spawn(move targ, { move a => vcpu_loop(move a) }) {
             .Ok(handle) => threads.push_linear(move handle),
             .Err(std.sys.Thread.SpawnError { arg, error }) => {
                 std.sync.Shared.release_mutex(move arg.serial)
+                std.sync.Shared.release_mutex(move arg.mmio)
                 KvmShim.request_shutdown()
                 Vec.drain_with(move threads) { move th => let _ = std.sys.Thread.join(move th) }
                 fail error
@@ -285,13 +363,13 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         total_exits += ex
     }
     let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
-    std.sys.Stdio.eprintln("[blood-hypervisor] Clean SMP shutdown: vcpus=${cfg.vcpus} total_exits=$total_exits elapsed=${elapsed_ms}ms")
+    std.sys.Stdio.eprintln("[blood-hypervisor] Clean shutdown: vcpus=${cfg.vcpus} total_exits=$total_exits elapsed=${elapsed_ms}ms")
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
     let args = std.os.args()
     let .Some(cfg) = parse_args(args.view_of()) else {
-        std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--cpus boot=N,max=N] [--memory size=NM] [--serial tty|null]")
+        std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--cpus boot=N,max=N] [--memory size=NM] [--disk path=...,readonly=off,serial=...] [--rng src=/dev/urandom] [--serial tty|null]")
         return 2u8
     }
     provide { std.Unsafe } {

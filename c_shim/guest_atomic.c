@@ -1,35 +1,44 @@
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
-uint16_t bhv_atomic_load_u16_acq(const uint8_t *addr) {
-    return atomic_load_explicit((const _Atomic uint16_t *)addr, memory_order_acquire);
+uint16_t bhv_atomic_load_u16_acq_at(const uint8_t *base, uint64_t off) {
+    return atomic_load_explicit((const _Atomic uint16_t *)(base + off), memory_order_acquire);
 }
 
-void bhv_atomic_store_u16_rel(uint8_t *addr, uint16_t val) {
-    atomic_store_explicit((_Atomic uint16_t *)addr, val, memory_order_release);
+void bhv_atomic_store_u16_rel_at(uint8_t *base, uint64_t off, uint16_t val) {
+    atomic_store_explicit((_Atomic uint16_t *)(base + off), val, memory_order_release);
 }
 
-uint32_t bhv_atomic_load_u32_acq(const uint8_t *addr) {
-    return atomic_load_explicit((const _Atomic uint32_t *)addr, memory_order_acquire);
+uint32_t bhv_atomic_load_u32_acq_at(const uint8_t *base, uint64_t off) {
+    return atomic_load_explicit((const _Atomic uint32_t *)(base + off), memory_order_acquire);
 }
 
-void bhv_atomic_store_u32_rel(uint8_t *addr, uint32_t val) {
-    atomic_store_explicit((_Atomic uint32_t *)addr, val, memory_order_release);
+void bhv_atomic_store_u32_rel_at(uint8_t *base, uint64_t off, uint32_t val) {
+    atomic_store_explicit((_Atomic uint32_t *)(base + off), val, memory_order_release);
 }
 
-uint64_t bhv_atomic_load_u64_acq(const uint8_t *addr) {
-    return atomic_load_explicit((const _Atomic uint64_t *)addr, memory_order_acquire);
+uint64_t bhv_atomic_load_u64_acq_at(const uint8_t *base, uint64_t off) {
+    return atomic_load_explicit((const _Atomic uint64_t *)(base + off), memory_order_acquire);
 }
 
-void bhv_atomic_store_u64_rel(uint8_t *addr, uint64_t val) {
-    atomic_store_explicit((_Atomic uint64_t *)addr, val, memory_order_release);
+void bhv_atomic_store_u64_rel_at(uint8_t *base, uint64_t off, uint64_t val) {
+    atomic_store_explicit((_Atomic uint64_t *)(base + off), val, memory_order_release);
 }
 
-void bhv_memcpy_from_guest(uint8_t *dst, const uint8_t *src, uint64_t len) {
+void bhv_memcpy_from_guest_at(uint8_t *dst, const uint8_t *base, uint64_t off, uint64_t len) {
     if (len > 0) {
-        memcpy(dst, src, (size_t)len);
+        memcpy(dst, base + off, (size_t)len);
+    }
+}
+
+void bhv_memcpy_to_guest_at(uint8_t *base, uint64_t off, const uint8_t *src, uint64_t len) {
+    if (len > 0) {
+        memcpy(base + off, src, (size_t)len);
     }
 }
 
@@ -65,4 +74,58 @@ void bhv_ptr_write_u32_le(uint8_t *base, uint64_t off, uint32_t val) {
 
 void bhv_ptr_write_u64_le(uint8_t *base, uint64_t off, uint64_t val) {
     memcpy(base + off, &val, sizeof(val));
+}
+
+int32_t bhv_open_disk(const char *path, uint32_t readonly, uint32_t direct) {
+    int flags = (readonly ? O_RDONLY : O_RDWR) | O_CLOEXEC;
+    if (direct) {
+        int fd = open(path, flags | O_DIRECT);
+        if (fd >= 0) return (int32_t)fd;
+        if (errno != EINVAL) return -1;
+    }
+    return (int32_t)open(path, flags);
+}
+
+int64_t bhv_file_size(int32_t fd) {
+    off_t sz = lseek(fd, 0, SEEK_END);
+    return (sz < 0) ? -1 : (int64_t)sz;
+}
+
+int64_t bhv_pread_to_guest(int32_t fd, uint8_t *guest_base, uint64_t gpa, uint64_t len, uint64_t file_off) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, guest_base + gpa + done, (size_t)(len - done), (off_t)(file_off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            memset(guest_base + gpa + done, 0, (size_t)(len - done));
+            return (int64_t)len;
+        }
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+int64_t bhv_pwrite_from_guest(int32_t fd, const uint8_t *guest_base, uint64_t gpa, uint64_t len, uint64_t file_off) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, guest_base + gpa + done, (size_t)(len - done), (off_t)(file_off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+int32_t bhv_fdatasync(int32_t fd) {
+    return (int32_t)fdatasync(fd);
+}
+
+int64_t bhv_read_fd_to_guest(int32_t fd, uint8_t *guest_base, uint64_t gpa, uint64_t len) {
+    ssize_t n = read(fd, guest_base + gpa, (size_t)len);
+    return (n < 0) ? -1 : (int64_t)n;
 }
