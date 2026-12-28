@@ -1,0 +1,4 @@
+.test-artifacts/
+.blood/
+blood-hypervisor
+target/

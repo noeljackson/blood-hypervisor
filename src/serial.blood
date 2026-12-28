@@ -1,0 +1,110 @@
+namespace blood_hypervisor
+
+pub const COM1_BASE: u16 = 0x3f8u16
+pub const COM1_END: u16  = 0x3ffu16
+pub const COM1_IRQ: u32  = 4u32
+
+// 16550A LSR bits: THRE (0x20) | TEMT (0x40)
+const LSR_TX_EMPTY: u8 = 0x60u8
+const IIR_NO_INT: u8   = 0x01u8
+const IIR_THRI: u8     = 0x02u8
+const IER_THRI: u8     = 0x02u8
+const LCR_DLAB: u8     = 0x80u8
+const MSR_READY: u8    = 0xb0u8 // DCD | DSR | CTS
+
+@derive(Copy)
+pub struct Serial16550 {
+    pub ier: u8,
+    pub iir: u8,
+    pub lcr: u8,
+    pub mcr: u8,
+    pub scr: u8,
+    pub dll: u8,
+    pub dlm: u8,
+    pub thr_int_pending: bool,
+    pub enabled: bool,
+}
+
+pub fn Serial16550.new(enabled: bool) -> Serial16550 {
+    Serial16550 {
+        ier: 0u8,
+        iir: IIR_NO_INT,
+        lcr: 0x03u8, // 8N1
+        mcr: 0x08u8, // OUT2
+        scr: 0u8,
+        dll: 0x0cu8, // 9600 baud default
+        dlm: 0u8,
+        thr_int_pending: false,
+        enabled,
+    }
+}
+
+priv fn pulse_com1_irq(vm_fd: i32) needs { KvmShim } {
+    let _ = try KvmShim.irq_line(vm_fd, COM1_IRQ, 1u32)
+    let _ = try KvmShim.irq_line(vm_fd, COM1_IRQ, 0u32)
+}
+
+pub fn Serial16550.io_out(mut s: Serial16550, vm_fd: i32, offset: u16, val: u8) needs { KvmShim } {
+    let dlab = (s.lcr & LCR_DLAB) != 0u8
+    if offset == 0u16 {
+        if dlab {
+            s.dll = val
+        } else {
+            if s.enabled {
+                let _ = KvmShim.write_stdout_byte(val)
+            }
+            s.thr_int_pending = true
+            if (s.ier & IER_THRI) != 0u8 {
+                pulse_com1_irq(vm_fd)
+            }
+        }
+    } else if offset == 1u16 {
+        if dlab {
+            s.dlm = val
+        } else {
+            let old_thri = (s.ier & IER_THRI) != 0u8
+            s.ier = val & 0x0fu8
+            let new_thri = (s.ier & IER_THRI) != 0u8
+            if !old_thri && new_thri {
+                s.thr_int_pending = true
+                pulse_com1_irq(vm_fd)
+            }
+        }
+    } else if offset == 2u16 {
+        // FCR write (FIFO control) - accepted
+    } else if offset == 3u16 {
+        s.lcr = val
+    } else if offset == 4u16 {
+        s.mcr = val
+    } else if offset == 7u16 {
+        s.scr = val
+    }
+}
+
+pub fn Serial16550.io_in(mut s: Serial16550, offset: u16) -> u8 {
+    let dlab = (s.lcr & LCR_DLAB) != 0u8
+    if offset == 0u16 {
+        if dlab { s.dll } else { 0u8 }
+    } else if offset == 1u16 {
+        if dlab { s.dlm } else { s.ier }
+    } else if offset == 2u16 {
+        if s.thr_int_pending && (s.ier & IER_THRI) != 0u8 {
+            s.thr_int_pending = false
+            IIR_THRI | 0xc0u8
+        } else {
+            IIR_NO_INT | 0xc0u8
+        }
+    } else if offset == 3u16 {
+        s.lcr
+    } else if offset == 4u16 {
+        s.mcr
+    } else if offset == 5u16 {
+        LSR_TX_EMPTY
+    } else if offset == 6u16 {
+        MSR_READY
+    } else if offset == 7u16 {
+        s.scr
+    } else {
+        0xffu8
+    }
+}

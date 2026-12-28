@@ -1,0 +1,119 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/kvm.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+int32_t bhv_open_rw(const char *path) {
+    return (int32_t)open(path, O_RDWR | O_CLOEXEC);
+}
+
+int32_t bhv_close(int32_t fd) {
+    return (int32_t)close(fd);
+}
+
+int32_t bhv_ioctl_val(int32_t fd, uint64_t req, uint64_t arg) {
+    return (int32_t)ioctl(fd, (unsigned long)req, (unsigned long)arg);
+}
+
+int32_t bhv_ioctl_ptr(int32_t fd, uint64_t req, void *arg) {
+    return (int32_t)ioctl(fd, (unsigned long)req, arg);
+}
+
+void *bhv_mmap_anon(uint64_t len) {
+    void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+
+void *bhv_mmap_fd(int32_t fd, uint64_t len) {
+    void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+
+int32_t bhv_munmap(void *addr, uint64_t len) {
+    return (int32_t)munmap(addr, (size_t)len);
+}
+
+int32_t bhv_kvm_init_vm_x86(int32_t vm_fd) {
+    if (ioctl(vm_fd, KVM_SET_TSS_ADDR, 0xfffbd000UL) < 0) {
+        return -1;
+    }
+    uint64_t ident_addr = 0xfffbc000ULL;
+    if (ioctl(vm_fd, KVM_SET_IDENTITY_MAP_ADDR, &ident_addr) < 0) {
+        return -1;
+    }
+    if (ioctl(vm_fd, KVM_CREATE_IRQCHIP) < 0) {
+        return -1;
+    }
+    struct kvm_pit_config pit;
+    memset(&pit, 0, sizeof(pit));
+    pit.flags = KVM_PIT_SPEAKER_DUMMY;
+    if (ioctl(vm_fd, KVM_CREATE_PIT2, &pit) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t bhv_kvm_setup_cpuid(int32_t kvm_fd, int32_t vcpu_fd, uint32_t vcpu_id, uint32_t num_vcpus) {
+    const uint32_t max_entries = 256;
+    size_t sz = sizeof(struct kvm_cpuid2) + max_entries * sizeof(struct kvm_cpuid_entry2);
+    struct kvm_cpuid2 *cpuid = (struct kvm_cpuid2 *)calloc(1, sz);
+    if (!cpuid) {
+        errno = ENOMEM;
+        return -1;
+    }
+    cpuid->nent = max_entries;
+    if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) < 0) {
+        int saved = errno;
+        free(cpuid);
+        errno = saved;
+        return -1;
+    }
+    for (uint32_t i = 0; i < cpuid->nent; i++) {
+        struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+        if (e->function == 0x1) {
+            // Set initial APIC ID (bits 31:24) and logical processor count (bits 23:16)
+            e->ebx = (e->ebx & 0x0000ffffU) | ((num_vcpus & 0xffU) << 16) | ((vcpu_id & 0xffU) << 24);
+            // Set HYPERVISOR bit (ECX bit 31) and TSC_DEADLINE (ECX bit 24)
+            e->ecx |= (1U << 31);
+        } else if (e->function == 0xb || e->function == 0x1f) {
+            e->edx = vcpu_id;
+        }
+    }
+    int ret = ioctl(vcpu_fd, KVM_SET_CPUID2, cpuid);
+    int saved = errno;
+    free(cpuid);
+    errno = saved;
+    return (int32_t)ret;
+}
+
+int32_t bhv_kvm_irq_line(int32_t vm_fd, uint32_t irq, uint32_t level) {
+    struct kvm_irq_level il;
+    il.irq = irq;
+    il.level = level;
+    return (int32_t)ioctl(vm_fd, KVM_IRQ_LINE, &il);
+}
+
+int32_t bhv_write_stdout_byte(uint8_t b) {
+    ssize_t n = write(1, &b, 1);
+    return (n == 1) ? 0 : -1;
+}
+
+void bhv_memcpy_to_guest(uint8_t *dst, const uint8_t *src, uint64_t len) {
+    if (len > 0) {
+        memcpy(dst, src, (size_t)len);
+    }
+}
+
+void bhv_memset_guest(uint8_t *dst, uint8_t val, uint64_t len) {
+    if (len > 0) {
+        memset(dst, (int)val, (size_t)len);
+    }
+}

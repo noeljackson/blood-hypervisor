@@ -1,0 +1,230 @@
+namespace blood_hypervisor
+
+struct CliConfig {
+    kernel: str,
+    initramfs: Option<str>,
+    cmdline: str,
+    memory_mib: u64,
+    serial_enabled: bool,
+}
+
+priv fn parse_args(args: [str]) -> Option<CliConfig> {
+    let kernel: Option<str> = .None
+    let initramfs: Option<str> = .None
+    let cmdline = "console=ttyS0 earlyprintk=ttyS0,keep rdinit=/init reboot=k panic=-1"
+    let memory_mib = 256u64
+    let serial_enabled = true
+
+    let i = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--kernel" && i + 1u64 < args.len() {
+            kernel = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if flag == "--initramfs" && i + 1u64 < args.len() {
+            initramfs = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if flag == "--cmdline" && i + 1u64 < args.len() {
+            cmdline = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--memory-mib" && i + 1u64 < args.len() {
+            memory_mib = std.num.parse_u64(args[i + 1u64]) ?? 256u64
+            i += 2u64
+        } else if flag == "--serial" && i + 1u64 < args.len() {
+            serial_enabled = args[i + 1u64] != "null"
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let .Some(k) = move kernel else { return .None }
+    .Some(CliConfig { kernel: k, initramfs, cmdline, memory_mib, serial_enabled })
+}
+
+priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, KvmShim } fails { std.os.Errno, std.sys.IoError, BootError, MemError } {
+    assert_kvm_abi_sizes()
+
+    let kernel_bytes = std.sys.Fs.read(cfg.kernel)?
+    let initrd_vec: Vec<u8> = match cfg.initramfs {
+        .Some(p) => std.sys.Fs.read(p)?,
+        .None => Vec.new(),
+    }
+
+    let kvm_fd = KvmShim.open_rw(c"/dev/kvm")?
+    defer KvmShim.close(kvm_fd)
+
+    let api_ver = KvmShim.ioctl_val(kvm_fd, KVM_GET_API_VERSION, 0u64)?
+    assert api_ver == 12i32
+
+    let vm_fd = KvmShim.ioctl_val(kvm_fd, KVM_CREATE_VM, 0u64)?
+    defer KvmShim.close(vm_fd)
+
+    let _ = KvmShim.init_vm_x86(vm_fd)?
+
+    let mem_size = cfg.memory_mib * 1024u64 * 1024u64
+    let .Some(ram_ptr) = KvmShim.mmap_anon(mem_size) else {
+        fail BootError.OutOfMemory
+    }
+    defer KvmShim.munmap(ram_ptr, mem_size)
+
+    let mem_region = KvmUserspaceMemoryRegion {
+        slot: 0u32,
+        flags: 0u32,
+        guest_phys_addr: 0u64,
+        memory_size: mem_size,
+        userspace_addr: ram_ptr.raw(),
+    }
+    let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region)?
+
+    let guest_mem = GuestMem { base: ram_ptr, size: mem_size }
+    let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), cfg.cmdline)?
+
+    std.sys.Stdio.eprintln(
+        "[blood-hypervisor] PVH loaded: entry=${loaded.entry_gpa} ram=${cfg.memory_mib}MiB initrd=${loaded.initrd_len}B"
+    )
+
+    let vcpu_fd = KvmShim.ioctl_val(vm_fd, KVM_CREATE_VCPU, 0u64)?
+    defer KvmShim.close(vcpu_fd)
+
+    let _ = KvmShim.setup_cpuid(kvm_fd, vcpu_fd, 0u32, 1u32)?
+    configure_pvh_vcpu(vcpu_fd, loaded.entry_gpa)?
+
+    let mmap_size = KvmShim.ioctl_val(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0u64)?.to_u64()
+    let .Some(kvm_run) = KvmShim.mmap_fd(vcpu_fd, mmap_size) else {
+        fail BootError.OutOfMemory
+    }
+    defer KvmShim.munmap(kvm_run, mmap_size)
+
+    let serial = Serial16550.new(cfg.serial_enabled)
+    let exits = 0u64
+    let t0 = std.perf.now_ns()
+
+    loop {
+        let rc = try KvmShim.ioctl_val(vcpu_fd, KVM_RUN, 0u64)
+        match rc {
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+            .Ok(_) => {}
+        }
+        std.sync.fence(std.sync.Ordering.Acquire)
+        exits += 1u64
+        let reason = ptr_read_u32_le(kvm_run, 8u64)
+
+        if reason == KVM_EXIT_IO {
+            let dir = ptr_read_u8(kvm_run, 32u64)
+            let size = ptr_read_u8(kvm_run, 33u64).to_u64()
+            let port = ptr_read_u16_le(kvm_run, 34u64)
+            let count = ptr_read_u32_le(kvm_run, 36u64).to_u64()
+            let data_off = ptr_read_u64_le(kvm_run, 40u64)
+
+            if port >= COM1_BASE && port <= COM1_END {
+                let reg_off = port - COM1_BASE
+                let k = 0u64
+                while k < count {
+                    let byte_off = data_off + k * size
+                    if dir == KVM_EXIT_IO_OUT {
+                        let b = ptr_read_u8(kvm_run, byte_off)
+                        serial.io_out(vm_fd, reg_off, b)
+                    } else {
+                        let b = serial.io_in(reg_off)
+                        ptr_write_u8(kvm_run, byte_off, b)
+                    }
+                    k += 1u64
+                }
+            } else if port == 0x64u16 && dir == KVM_EXIT_IO_OUT {
+                // i8042 keyboard controller reset (0xfe) -> clean reboot/shutdown
+                let cmd = ptr_read_u8(kvm_run, data_off)
+                if cmd == 0xfeu8 {
+                    let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Guest requested i8042 reset (clean exit after $exits exits, ${elapsed_ms}ms)")
+                    break
+                }
+            } else if port == 0xcf9u16 && dir == KVM_EXIT_IO_OUT {
+                let cmd = ptr_read_u8(kvm_run, data_off)
+                if (cmd & 0x06u8) != 0u8 {
+                    let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Guest requested CF9 reset (clean exit after $exits exits, ${elapsed_ms}ms)")
+                    break
+                }
+            } else if dir == KVM_EXIT_IO_IN {
+                // Unhandled legacy ISA/PCI port read: return 0xff
+                let total = size * count
+                let j = 0u64
+                while j < total {
+                    ptr_write_u8(kvm_run, data_off + j, 0xffu8)
+                    j += 1u64
+                }
+            }
+        } else if reason == KVM_EXIT_HLT {
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+            std.sys.Stdio.eprintln("[blood-hypervisor] KVM_EXIT_HLT after $exits exits (${elapsed_ms}ms)")
+            break
+        } else if reason == KVM_EXIT_SHUTDOWN {
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+            std.sys.Stdio.eprintln("[blood-hypervisor] KVM_EXIT_SHUTDOWN after $exits exits (${elapsed_ms}ms)")
+            break
+        } else if reason == KVM_EXIT_MMIO {
+            // Unhandled MMIO read: zero-fill response so early probes don't crash
+            let is_write = ptr_read_u8(kvm_run, 48u64)
+            if is_write == 0u8 {
+                let mlen = ptr_read_u32_le(kvm_run, 44u64).to_u64()
+                let j = 0u64
+                while j < mlen && j < 8u64 {
+                    ptr_write_u8(kvm_run, 40u64 + j, 0xffu8)
+                    j += 1u64
+                }
+            }
+        } else {
+            let regs = zero_regs()
+            let _ = try KvmShim.ioctl_regs(vcpu_fd, KVM_GET_REGS, mut regs)
+            std.sys.Stdio.eprintln(
+                "[blood-hypervisor] Unexpected KVM exit reason=$reason rip=${regs.rip} after $exits exits"
+            )
+            break
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let .Some(cfg) = parse_args(args.view_of()) else {
+        std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--memory-mib <N>] [--serial tty|null]")
+        return 2u8
+    }
+    provide { std.Unsafe } {
+        provide { KvmShim } {
+            try {
+                run_vm(cfg)?
+                0u8
+            } catch {
+                std.os.Errno { code } => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] KVM/OS errno: $code")
+                    1u8
+                }
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] I/O error reading kernel/initramfs")
+                    1u8
+                }
+                BootError.InvalidElf => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Boot error: InvalidElf")
+                    1u8
+                }
+                BootError.MissingPvhEntry => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Boot error: MissingPvhEntry")
+                    1u8
+                }
+                BootError.OutOfMemory => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Boot error: OutOfMemory")
+                    1u8
+                }
+                MemError { gpa, len } => {
+                    std.sys.Stdio.eprintln("[blood-hypervisor] Guest memory bounds error: gpa=$gpa len=$len")
+                    1u8
+                }
+            }
+        }
+    }
+}

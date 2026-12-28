@@ -1,0 +1,86 @@
+namespace blood_hypervisor
+
+@derive(Copy, Show)
+pub struct MemError {
+    pub gpa: u64,
+    pub len: u64,
+}
+
+@derive(Copy)
+pub struct GuestMem {
+    pub base: std.ffi.MutPtr<u8>,
+    pub size: u64,
+}
+
+pub fn GuestMem.check(m: GuestMem, gpa: u64, len: u64) -> () fails { MemError } {
+    if gpa > m.size || len > m.size - gpa {
+        fail MemError { gpa, len }
+    }
+}
+
+pub fn GuestMem.write_u8(m: GuestMem, gpa: u64, val: u8) -> () needs { std.Unsafe } fails { MemError } {
+    m.check(gpa, 1u64)?
+    m.base.write_at(gpa, val)
+}
+
+pub fn GuestMem.write_u16_le(m: GuestMem, gpa: u64, val: u16) -> () needs { std.Unsafe } fails { MemError } {
+    m.check(gpa, 2u64)?
+    m.base.write_at(gpa, (val & 0xffu16).to_u8())
+    m.base.write_at(gpa + 1u64, ((val >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn GuestMem.write_u32_le(m: GuestMem, gpa: u64, val: u32) -> () needs { std.Unsafe } fails { MemError } {
+    m.check(gpa, 4u64)?
+    m.base.write_at(gpa, (val & 0xffu32).to_u8())
+    m.base.write_at(gpa + 1u64, ((val >> 8u32) & 0xffu32).to_u8())
+    m.base.write_at(gpa + 2u64, ((val >> 16u32) & 0xffu32).to_u8())
+    m.base.write_at(gpa + 3u64, ((val >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn GuestMem.write_u64_le(m: GuestMem, gpa: u64, val: u64) -> () needs { std.Unsafe } fails { MemError } {
+    m.check(gpa, 8u64)?
+    m.write_u32_le(gpa, (val & 0xffffffffu64).to_u32())?
+    m.write_u32_le(gpa + 4u64, ((val >> 32u64) & 0xffffffffu64).to_u32())?
+}
+
+pub fn GuestMem.write_slice(m: GuestMem, gpa: u64, data: [u8]) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+    m.check(gpa, data.len())?
+    if data.len() > 0u64 {
+        KvmShim.memcpy_to_guest(m.base.byte_add(gpa), data, data.len())
+    }
+}
+
+pub fn GuestMem.zero_range(m: GuestMem, gpa: u64, len: u64) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+    m.check(gpa, len)?
+    if len > 0u64 {
+        KvmShim.memset_guest(m.base.byte_add(gpa), 0u8, len)
+    }
+}
+
+pub fn ptr_read_u8(base: std.ffi.MutPtr<u8>, off: u64) -> u8 needs { std.Unsafe } {
+    base.byte_add(off).read()
+}
+
+pub fn ptr_write_u8(base: std.ffi.MutPtr<u8>, off: u64, val: u8) needs { std.Unsafe } {
+    base.byte_add(off).write(val)
+}
+
+pub fn ptr_read_u16_le(base: std.ffi.MutPtr<u8>, off: u64) -> u16 needs { std.Unsafe } {
+    let b0 = ptr_read_u8(base, off).to_u16()
+    let b1 = ptr_read_u8(base, off + 1u64).to_u16()
+    b0 | (b1 << 8u16)
+}
+
+pub fn ptr_read_u32_le(base: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    let b0 = ptr_read_u8(base, off).to_u32()
+    let b1 = ptr_read_u8(base, off + 1u64).to_u32()
+    let b2 = ptr_read_u8(base, off + 2u64).to_u32()
+    let b3 = ptr_read_u8(base, off + 3u64).to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn ptr_read_u64_le(base: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    let lo = ptr_read_u32_le(base, off).to_u64()
+    let hi = ptr_read_u32_le(base, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}

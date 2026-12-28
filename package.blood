@@ -1,0 +1,28 @@
+Package {
+    name: "blood_hypervisor"
+    src: "src"
+    entry: "blood_hypervisor.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "bhv_open_rw",
+            "bhv_close",
+            "bhv_ioctl_val",
+            "bhv_ioctl_ptr",
+            "bhv_mmap_anon",
+            "bhv_mmap_fd",
+            "bhv_munmap",
+            "bhv_kvm_init_vm_x86",
+            "bhv_kvm_setup_cpuid",
+            "bhv_kvm_irq_line",
+            "bhv_write_stdout_byte",
+            "bhv_memcpy_to_guest",
+            "bhv_memset_guest",
+        ]
+        linux: Link {
+            c_sources: ["c_shim/kvm_ioctl.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

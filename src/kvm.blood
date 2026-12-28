@@ -1,0 +1,152 @@
+namespace blood_hypervisor
+
+pub const KVM_GET_API_VERSION: u64        = 0xae00u64
+pub const KVM_CREATE_VM: u64              = 0xae01u64
+pub const KVM_GET_VCPU_MMAP_SIZE: u64     = 0xae04u64
+pub const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020ae46u64
+pub const KVM_CREATE_VCPU: u64            = 0xae41u64
+pub const KVM_GET_SREGS: u64              = 0x8138ae83u64
+pub const KVM_SET_SREGS: u64              = 0x4138ae84u64
+pub const KVM_GET_REGS: u64               = 0x8090ae81u64
+pub const KVM_SET_REGS: u64               = 0x4090ae82u64
+pub const KVM_RUN: u64                    = 0xae80u64
+
+pub const KVM_EXIT_UNKNOWN: u32       = 0u32
+pub const KVM_EXIT_IO: u32            = 2u32
+pub const KVM_EXIT_HLT: u32           = 5u32
+pub const KVM_EXIT_MMIO: u32          = 6u32
+pub const KVM_EXIT_SHUTDOWN: u32      = 8u32
+pub const KVM_EXIT_FAIL_ENTRY: u32    = 9u32
+pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17u32
+
+pub const KVM_EXIT_IO_IN: u8  = 0u8
+pub const KVM_EXIT_IO_OUT: u8 = 1u8
+
+@repr(C)
+@derive(Copy)
+pub struct KvmUserspaceMemoryRegion {
+    pub slot: u32,
+    pub flags: u32,
+    pub guest_phys_addr: u64,
+    pub memory_size: u64,
+    pub userspace_addr: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct KvmSegment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub seg_type: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+    pub padding: u8,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct KvmDtable {
+    pub base: u64,
+    pub limit: u16,
+    pub padding: [u16; 3],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct KvmSregs {
+    pub cs: KvmSegment,
+    pub ds: KvmSegment,
+    pub es: KvmSegment,
+    pub fs: KvmSegment,
+    pub gs: KvmSegment,
+    pub ss: KvmSegment,
+    pub tr: KvmSegment,
+    pub ldt: KvmSegment,
+    pub gdt: KvmDtable,
+    pub idt: KvmDtable,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    pub apic_base: u64,
+    pub interrupt_bitmap: [u64; 4],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct KvmRegs {
+    pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
+    pub rsi: u64, pub rdi: u64, pub rsp: u64, pub rbp: u64,
+    pub r8: u64,  pub r9: u64,  pub r10: u64, pub r11: u64,
+    pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub rip: u64, pub rflags: u64,
+}
+
+pub extern service KvmShim {
+    fn open_rw(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bhv_open_rw"
+    fn close(fd: i32) -> i32 = "bhv_close"
+    fn ioctl_val(fd: i32, req: u64, arg: u64) -> i32 fails { std.os.Errno } = "bhv_ioctl_val"
+    fn ioctl_mem_region(fd: i32, req: u64, arg: KvmUserspaceMemoryRegion) -> i32 fails { std.os.Errno } = "bhv_ioctl_ptr"
+    fn ioctl_sregs(fd: i32, req: u64, mut arg: KvmSregs) -> i32 fails { std.os.Errno } = "bhv_ioctl_ptr"
+    fn ioctl_regs(fd: i32, req: u64, mut arg: KvmRegs) -> i32 fails { std.os.Errno } = "bhv_ioctl_ptr"
+    fn mmap_anon(len: u64) -> Option<std.ffi.MutPtr<u8>> = "bhv_mmap_anon"
+    fn mmap_fd(fd: i32, len: u64) -> Option<std.ffi.MutPtr<u8>> = "bhv_mmap_fd"
+    fn munmap(addr: std.ffi.MutPtr<u8>, len: u64) -> i32 = "bhv_munmap"
+    fn init_vm_x86(vm_fd: i32) -> i32 fails { std.os.Errno } = "bhv_kvm_init_vm_x86"
+    fn setup_cpuid(kvm_fd: i32, vcpu_fd: i32, vcpu_id: u32, num_vcpus: u32) -> i32 fails { std.os.Errno } = "bhv_kvm_setup_cpuid"
+    fn irq_line(vm_fd: i32, irq: u32, level: u32) -> i32 fails { std.os.Errno } = "bhv_kvm_irq_line"
+    fn write_stdout_byte(b: u8) -> i32 = "bhv_write_stdout_byte"
+    fn memcpy_to_guest(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], len: u64) = "bhv_memcpy_to_guest"
+    fn memset_guest(dst: std.ffi.MutPtr<u8>, val: u8, len: u64) = "bhv_memset_guest"
+}
+
+pub fn assert_kvm_abi_sizes() {
+    assert std.mem.size_of<KvmUserspaceMemoryRegion>() == 32u64
+    assert std.mem.size_of<KvmSegment>() == 24u64
+    assert std.mem.size_of<KvmDtable>() == 16u64
+    assert std.mem.size_of<KvmSregs>() == 312u64
+    assert std.mem.size_of<KvmRegs>() == 144u64
+}
+
+pub fn zero_segment() -> KvmSegment {
+    KvmSegment {
+        base: 0u64, limit: 0u32, selector: 0u16, seg_type: 0u8,
+        present: 0u8, dpl: 0u8, db: 0u8, s: 0u8, l: 0u8,
+        g: 0u8, avl: 0u8, unusable: 0u8, padding: 0u8,
+    }
+}
+
+pub fn zero_dtable() -> KvmDtable {
+    KvmDtable { base: 0u64, limit: 0u16, padding: [0u16; 3] }
+}
+
+pub fn zero_sregs() -> KvmSregs {
+    let s = zero_segment()
+    let d = zero_dtable()
+    KvmSregs {
+        cs: s, ds: s, es: s, fs: s, gs: s, ss: s, tr: s, ldt: s,
+        gdt: d, idt: d,
+        cr0: 0u64, cr2: 0u64, cr3: 0u64, cr4: 0u64, cr8: 0u64,
+        efer: 0u64, apic_base: 0u64,
+        interrupt_bitmap: [0u64; 4],
+    }
+}
+
+pub fn zero_regs() -> KvmRegs {
+    KvmRegs {
+        rax: 0u64, rbx: 0u64, rcx: 0u64, rdx: 0u64,
+        rsi: 0u64, rdi: 0u64, rsp: 0u64, rbp: 0u64,
+        r8: 0u64,  r9: 0u64,  r10: 0u64, r11: 0u64,
+        r12: 0u64, r13: 0u64, r14: 0u64, r15: 0u64,
+        rip: 0u64, rflags: 0u64,
+    }
+}
