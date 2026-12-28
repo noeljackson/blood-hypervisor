@@ -125,6 +125,7 @@ pub shareable extern service KvmShim {
     fn pwrite_from_guest(fd: i32, base: std.ffi.MutPtr<u8>, gpa: u64, len: u64, file_off: u64) -> i64 = "bhv_pwrite_from_guest"
     fn fdatasync(fd: i32) -> i32 = "bhv_fdatasync"
     fn read_fd_to_guest(fd: i32, base: std.ffi.MutPtr<u8>, gpa: u64, len: u64) -> i64 = "bhv_read_fd_to_guest"
+    fn blk_rw_iov(fd: i32, base: std.ffi.MutPtr<u8>, mem_size: u64, @ptr gpas: [u64], @ptr lens: [u32], count: u32, file_off: u64, is_write: u32) -> i64 = "bhv_blk_rw_iov"
     fn vcpu_signals_init(num_vcpus: u32) = "bhv_vcpu_signals_init"
     fn vcpu_register_self(vcpu_id: u32) = "bhv_vcpu_register_self"
     fn vcpu_kick_all() = "bhv_vcpu_kick_all"
@@ -149,6 +150,7 @@ pub shareable extern service KvmShim {
     fn fd_write_all(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "bhv_fd_write_all"
     fn unix_send_with_fd(sock_fd: i32, @ptr msg: [u8], msg_len: u64, send_fd: i32) -> i32 = "bhv_unix_send_with_fd"
     fn sleep_ms(ms: u32) = "bhv_sleep_ms"
+    fn poll_fds(@ptr fds: [i32], count: u32, timeout_ms: i32) -> i32 = "bhv_poll_fds"
     fn vcpu_fd_clear_all() = "bhv_vcpu_fd_clear_all"
     fn vcpu_fd_register(vcpu_id: u32, fd: i32) = "bhv_vcpu_fd_register"
     fn snapshot_save_state(vm_fd: i32, num_vcpus: u32, path: std.ffi.CStr) -> i32 = "bhv_snapshot_save_state"
@@ -168,6 +170,11 @@ pub shareable extern service KvmShim {
     fn landlock_restrict(ruleset_fd: i32) -> i32 = "bhv_landlock_restrict"
     fn seccomp_install() -> i32 = "bhv_seccomp_install"
     fn getpid() -> i32 = "bhv_getpid"
+    fn blk_fast_activate(slot: u32, vm_fd: i32, disk_fd: i32, irq: u32, readonly: u32, ram: std.ffi.MutPtr<u8>, mem_size: u64, mmio_gpa: u64, desc_gpa: u64, avail_gpa: u64, used_gpa: u64, qsize: u16, next_avail: u16, next_used: u16, serial: std.ffi.CStr) -> i32 = "bhv_blk_fast_activate"
+    fn blk_fast_irq_status(slot: u32) -> u32 = "bhv_blk_fast_irq_status"
+    fn blk_fast_irq_ack(slot: u32, ack: u32) = "bhv_blk_fast_irq_ack"
+    fn blk_fast_get_next_avail(slot: u32) -> u16 = "bhv_blk_fast_get_next_avail"
+    fn blk_fast_get_next_used(slot: u32) -> u16 = "bhv_blk_fast_get_next_used"
 }
 
 pub fn assert_kvm_abi_sizes() {

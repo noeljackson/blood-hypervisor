@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 uint16_t bhv_atomic_load_u16_acq_at(const uint8_t *base, uint64_t off) {
@@ -127,5 +128,32 @@ int32_t bhv_fdatasync(int32_t fd) {
 
 int64_t bhv_read_fd_to_guest(int32_t fd, uint8_t *guest_base, uint64_t gpa, uint64_t len) {
     ssize_t n = read(fd, guest_base + gpa, (size_t)len);
+    return (n < 0) ? -1 : (int64_t)n;
+}
+
+// Vectored single-syscall scatter-gather block I/O directly to/from guest RAM
+int64_t bhv_blk_rw_iov(
+    int32_t fd,
+    uint8_t *guest_base,
+    uint64_t mem_size,
+    const uint64_t *gpas,
+    const uint32_t *lens,
+    uint32_t count,
+    uint64_t file_off,
+    uint32_t is_write
+) {
+    if (count == 0) return 0;
+    if (count > 128) count = 128;
+    struct iovec iov[128];
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (gpas[i] > mem_size || (uint64_t)lens[i] > mem_size - gpas[i]) return -1;
+        iov[i].iov_base = guest_base + gpas[i];
+        iov[i].iov_len = (size_t)lens[i];
+        total += (uint64_t)lens[i];
+    }
+    ssize_t n = is_write
+        ? pwritev(fd, iov, (int)count, (off_t)file_off)
+        : preadv(fd, iov, (int)count, (off_t)file_off);
     return (n < 0) ? -1 : (int64_t)n;
 }

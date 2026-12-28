@@ -44,6 +44,7 @@ Package {
             "bhv_pwrite_from_guest",
             "bhv_fdatasync",
             "bhv_read_fd_to_guest",
+            "bhv_blk_rw_iov",
             "bhv_vcpu_signals_init",
             "bhv_vcpu_register_self",
             "bhv_vcpu_kick_all",
@@ -61,6 +62,7 @@ Package {
             "bhv_fd_write_all",
             "bhv_unix_send_with_fd",
             "bhv_sleep_ms",
+            "bhv_poll_fds",
             "bhv_vcpu_fd_clear_all",
             "bhv_vcpu_fd_register",
             "bhv_snapshot_save_state",
@@ -80,6 +82,11 @@ Package {
             "bhv_landlock_restrict",
             "bhv_seccomp_install",
             "bhv_getpid",
+            "bhv_blk_fast_activate",
+            "bhv_blk_fast_irq_status",
+            "bhv_blk_fast_irq_ack",
+            "bhv_blk_fast_get_next_avail",
+            "bhv_blk_fast_get_next_used",
         ]
         linux: Link {
             c_sources: [
@@ -88,6 +95,7 @@ Package {
                 "c_shim/vcpu_signal.c",
                 "c_shim/vsock_net.c",
                 "c_shim/snapshot_sec.c",
+                "c_shim/blk_fast.c",
             ]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
             ld_flags: ["-pthread"]

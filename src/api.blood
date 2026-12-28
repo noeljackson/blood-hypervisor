@@ -179,6 +179,7 @@ pub fn api_server_loop(move arg: ApiThreadArg) -> u64 needs { std.sys.Fs, KvmShi
     defer KvmShim.close(arg.listen_fd)
     defer std.sync.Shared.release_mutex(move arg.mmio)
     let handled = 0u64
+    let fds = [arg.listen_fd]
     loop {
         if KvmShim.is_shutdown() != 0u32 { break }
         let cfd = KvmShim.unix_accept_nb(arg.listen_fd)
@@ -186,7 +187,7 @@ pub fn api_server_loop(move arg: ApiThreadArg) -> u64 needs { std.sys.Fs, KvmShi
             handle_api_conn(cfd, arg)
             handled += 1u64
         } else {
-            KvmShim.sleep_ms(5u32)
+            let _ = KvmShim.poll_fds(fds, 1u32, 20i32)
         }
     }
     handled

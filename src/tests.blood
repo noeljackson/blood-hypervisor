@@ -40,3 +40,35 @@ test "VirtioMmioState register read/write and feature negotiation" {
     let _ = st.write_reg(VIRTIO_MMIO_STATUS, 0u32, mut qs)
     assert !qs[0u64].ready
 }
+
+test "GuestMem.check rejects out-of-bounds and wraparound GPAs" {
+    let mem = GuestMem { base: std.ffi.MutPtr.null(), size: 65536u64 }
+    assert (try mem.check(0u64, 4096u64)) is .Ok(_)
+    assert (try mem.check(65536u64, 0u64)) is .Ok(_)
+    assert (try mem.check(65536u64, 1u64)) is .Err(_)
+    assert (try mem.check(65000u64, 1000u64)) is .Err(_)
+    assert (try mem.check(0xfffffffffffff000u64, 8192u64)) is .Err(_)
+}
+
+test "Serial16550 loopback reflects MCR bits in MSR and loops THR to RBR" {
+    let s = Serial16550.new(false)
+    provide { KvmShim } {
+        s.io_out(-1i32, 4u16, 0x1fu8) // MCR_LOOP | DTR | RTS | OUT1 | OUT2
+        assert s.io_in(6u16) == 0xf0u8 // DCD | RI | DSR | CTS
+        s.io_out(-1i32, 0u16, 0x42u8)
+        assert (s.io_in(5u16) & 0x01u8) == 0x01u8 // LSR_DATA_READY
+        assert s.io_in(0u16) == 0x42u8
+        assert (s.io_in(5u16) & 0x01u8) == 0x00u8 // cleared after read
+    }
+}
+
+test "VirtioMmioState ignores out-of-range queue selector safely" {
+    let st = VirtioMmioState.new(VIRTIO_ID_BLK, 5u32, 0u64)
+    let qs = [VirtQueue.new(256u16)]
+    let _ = st.write_reg(VIRTIO_MMIO_QUEUE_SEL, 99u32, mut qs)
+    assert st.read_reg(VIRTIO_MMIO_QUEUE_NUM_MAX, qs) == 0u32
+    assert st.read_reg(VIRTIO_MMIO_QUEUE_READY, qs) == 0u32
+    let _ = st.write_reg(VIRTIO_MMIO_QUEUE_NUM, 128u32, mut qs)
+    assert qs[0u64].size == 256u16 // untouched
+}
+

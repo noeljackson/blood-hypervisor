@@ -3,9 +3,12 @@
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
 #include <linux/kvm.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -148,17 +151,28 @@ int32_t bhv_snapshot_save_state(int32_t vm_fd, uint32_t num_vcpus, const char *p
 
     int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out < 0) goto fail;
-    const uint8_t *p = (const uint8_t *)blob;
-    size_t rem = sizeof(bhv_vm_state_blob_t);
-    while (rem > 0) {
-        ssize_t n = write(out, p, rem);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            close(out);
-            goto fail;
+    // Compact write: header up to vcpus[0], then only num_vcpus blobs, then virtio_slots
+    size_t hdr_sz = offsetof(bhv_vm_state_blob_t, vcpus);
+    size_t vcpu_sz = (size_t)num_vcpus * sizeof(bhv_vcpu_blob_t);
+    size_t slot_sz = sizeof(blob->virtio_slots);
+    struct { const uint8_t *ptr; size_t len; } parts[3] = {
+        { (const uint8_t *)blob, hdr_sz },
+        { (const uint8_t *)blob->vcpus, vcpu_sz },
+        { (const uint8_t *)blob->virtio_slots, slot_sz },
+    };
+    for (int p_i = 0; p_i < 3; p_i++) {
+        const uint8_t *p = parts[p_i].ptr;
+        size_t rem = parts[p_i].len;
+        while (rem > 0) {
+            ssize_t n = write(out, p, rem);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                close(out);
+                goto fail;
+            }
+            p += n;
+            rem -= (size_t)n;
         }
-        p += n;
-        rem -= (size_t)n;
     }
     close(out);
     free(blob);
@@ -183,8 +197,41 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         close(fd);
         return -1;
     }
+    size_t hdr_sz = offsetof(bhv_vm_state_blob_t, vcpus);
     uint8_t *p = (uint8_t *)blob;
-    size_t rem = sizeof(bhv_vm_state_blob_t);
+    size_t rem = hdr_sz;
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            free(blob);
+            return -1;
+        }
+        p += n;
+        rem -= (size_t)n;
+    }
+    if (blob->magic != BHV_STATE_MAGIC || blob->num_vcpus == 0 || blob->num_vcpus > BHV_MAX_SNAP_VCPUS) {
+        close(fd);
+        free(blob);
+        return -1;
+    }
+    size_t vcpu_sz = (size_t)blob->num_vcpus * sizeof(bhv_vcpu_blob_t);
+    p = (uint8_t *)blob->vcpus;
+    rem = vcpu_sz;
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            free(blob);
+            return -1;
+        }
+        p += n;
+        rem -= (size_t)n;
+    }
+    p = (uint8_t *)blob->virtio_slots;
+    rem = sizeof(blob->virtio_slots);
     while (rem > 0) {
         ssize_t n = read(fd, p, rem);
         if (n <= 0) {
@@ -197,10 +244,6 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         rem -= (size_t)n;
     }
     close(fd);
-    if (blob->magic != BHV_STATE_MAGIC) {
-        free(blob);
-        return -1;
-    }
     g_loaded_state = blob;
     return (int32_t)blob->num_vcpus;
 }
@@ -264,40 +307,105 @@ uint64_t bhv_snap_slot_get_vq(uint32_t slot, uint32_t qidx, uint32_t field_idx) 
     }
 }
 
-// Sparse memory dump using SEEK_DATA/SEEK_HOLE on memfd (or non-zero 4KiB page scan)
+typedef struct {
+    int out_fd;
+    const uint8_t *ram;
+    const uint64_t *offs;
+    const uint64_t *lens;
+    uint32_t count;
+    _Atomic uint32_t *next_idx;
+    _Atomic int32_t *err;
+} bhv_snap_worker_t;
+
+static void *bhv_snap_pwrite_worker(void *arg) {
+    bhv_snap_worker_t *w = (bhv_snap_worker_t *)arg;
+    for (;;) {
+        uint32_t i = atomic_fetch_add_explicit(w->next_idx, 1, memory_order_relaxed);
+        if (i >= w->count) break;
+        if (atomic_load_explicit(w->err, memory_order_relaxed) != 0) break;
+        uint64_t off = w->offs[i];
+        uint64_t rem = w->lens[i];
+        uint64_t done = 0;
+        while (done < rem) {
+            ssize_t n = pwrite(w->out_fd, w->ram + off + done, (size_t)(rem - done), (off_t)(off + done));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                atomic_store_explicit(w->err, -1, memory_order_relaxed);
+                return NULL;
+            }
+            done += (uint64_t)n;
+        }
+    }
+    return NULL;
+}
+
+// Sparse memory dump: tries O(1) FICLONE reflink first, else 4-thread parallel SEEK_DATA/SEEK_HOLE pwrite
 int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ram_size, const char *path) {
     int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out < 0) return -1;
+
+    // Fast path 1: O(1) reflink clone if backing FD is on a CoW filesystem (btrfs/xfs/tmpfs)
+    if (memfd >= 0 && ioctl(out, FICLONE, memfd) == 0) {
+        close(out);
+        return 0;
+    }
+
     if (ftruncate(out, (off_t)ram_size) < 0) {
         close(out);
         return -1;
     }
 
     if (memfd >= 0) {
+        // Split SEEK_DATA..SEEK_HOLE extents into <= 2 MiB chunks and pwrite across 4 threads
+        uint64_t cap = 256;
+        uint64_t *offs = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        uint64_t *lens = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        uint32_t count = 0;
+        if (!offs || !lens) {
+            free(offs); free(lens); close(out); return -1;
+        }
         off_t off = 0;
         while ((uint64_t)off < ram_size) {
             off_t data_off = lseek(memfd, off, SEEK_DATA);
             if (data_off < 0) {
                 if (errno == ENXIO) break;
-                close(out);
-                return -1;
+                free(offs); free(lens); close(out); return -1;
             }
             off_t hole_off = lseek(memfd, data_off, SEEK_HOLE);
             if (hole_off < 0) hole_off = (off_t)ram_size;
             if ((uint64_t)hole_off > ram_size) hole_off = (off_t)ram_size;
-            uint64_t chunk = (uint64_t)(hole_off - data_off);
-            uint64_t written = 0;
-            while (written < chunk) {
-                ssize_t n = pwrite(out, ram + data_off + written, (size_t)(chunk - written), data_off + (off_t)written);
-                if (n <= 0) {
-                    if (n < 0 && errno == EINTR) continue;
-                    close(out);
-                    return -1;
+            uint64_t cur = (uint64_t)data_off;
+            uint64_t end = (uint64_t)hole_off;
+            while (cur < end) {
+                uint64_t chunk = end - cur;
+                if (chunk > (2ULL * 1024 * 1024)) chunk = 2ULL * 1024 * 1024;
+                if (count >= cap) {
+                    cap *= 2;
+                    offs = (uint64_t *)realloc(offs, cap * sizeof(uint64_t));
+                    lens = (uint64_t *)realloc(lens, cap * sizeof(uint64_t));
                 }
-                written += (uint64_t)n;
+                offs[count] = cur;
+                lens[count] = chunk;
+                count++;
+                cur += chunk;
             }
             off = hole_off;
         }
+        _Atomic uint32_t next_idx = 0;
+        _Atomic int32_t err = 0;
+        bhv_snap_worker_t w = { out, ram, offs, lens, count, &next_idx, &err };
+        if (count >= 4) {
+            pthread_t th[3];
+            for (int t = 0; t < 3; t++) pthread_create(&th[t], NULL, bhv_snap_pwrite_worker, &w);
+            bhv_snap_pwrite_worker(&w);
+            for (int t = 0; t < 3; t++) pthread_join(th[t], NULL);
+        } else {
+            bhv_snap_pwrite_worker(&w);
+        }
+        free(offs);
+        free(lens);
+        close(out);
+        return (atomic_load(&err) == 0) ? 0 : -1;
     } else {
         // Anonymous RAM: write only non-zero 4 KiB pages to keep output sparse
         uint8_t zeros[4096];
@@ -407,10 +515,10 @@ int32_t bhv_landlock_restrict(int32_t ruleset_fd) {
     return (ret < 0) ? -1 : 0;
 }
 
-// --- Seccomp-BPF confinement (blocks dangerous host-escape syscalls with EPERM) ---
-#define DENY_SYSCALL(nr) \
+// --- Strict default-deny Seccomp-BPF allowlist (only exact VMM/KVM/virtio/runtime syscalls permitted) ---
+#define ALLOW_SYSCALL(nr) \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
-    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA))
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 
 int32_t bhv_seccomp_install(void) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
@@ -421,23 +529,78 @@ int32_t bhv_seccomp_install(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         // Load syscall number
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
-        DENY_SYSCALL(SYS_execve),
-        DENY_SYSCALL(SYS_execveat),
-        DENY_SYSCALL(SYS_fork),
-        DENY_SYSCALL(SYS_vfork),
-        DENY_SYSCALL(SYS_ptrace),
-        DENY_SYSCALL(SYS_mount),
-        DENY_SYSCALL(SYS_umount2),
-        DENY_SYSCALL(SYS_chroot),
-        DENY_SYSCALL(SYS_pivot_root),
-        DENY_SYSCALL(SYS_kexec_load),
-        DENY_SYSCALL(SYS_init_module),
-        DENY_SYSCALL(SYS_finit_module),
-        DENY_SYSCALL(SYS_delete_module),
-        DENY_SYSCALL(SYS_reboot),
-        DENY_SYSCALL(SYS_bpf),
-        DENY_SYSCALL(SYS_userfaultfd),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // Core I/O & KVM ioctls
+        ALLOW_SYSCALL(SYS_read),
+        ALLOW_SYSCALL(SYS_write),
+        ALLOW_SYSCALL(SYS_pread64),
+        ALLOW_SYSCALL(SYS_pwrite64),
+        ALLOW_SYSCALL(SYS_preadv),
+        ALLOW_SYSCALL(SYS_pwritev),
+        ALLOW_SYSCALL(SYS_ioctl),
+        ALLOW_SYSCALL(SYS_openat),
+        ALLOW_SYSCALL(SYS_close),
+        ALLOW_SYSCALL(SYS_lseek),
+        ALLOW_SYSCALL(SYS_fstat),
+        ALLOW_SYSCALL(SYS_newfstatat),
+        ALLOW_SYSCALL(SYS_statx),
+        ALLOW_SYSCALL(SYS_ftruncate),
+        ALLOW_SYSCALL(SYS_fdatasync),
+        ALLOW_SYSCALL(SYS_fsync),
+        ALLOW_SYSCALL(SYS_copy_file_range),
+        ALLOW_SYSCALL(SYS_fcntl),
+        ALLOW_SYSCALL(SYS_unlink),
+        ALLOW_SYSCALL(SYS_unlinkat),
+        // Memory management
+        ALLOW_SYSCALL(SYS_mmap),
+        ALLOW_SYSCALL(SYS_munmap),
+        ALLOW_SYSCALL(SYS_mprotect),
+        ALLOW_SYSCALL(SYS_madvise),
+        ALLOW_SYSCALL(SYS_brk),
+        ALLOW_SYSCALL(SYS_mremap),
+        // Polling, eventfd, Unix sockets (vsock, API, vhost-user)
+        ALLOW_SYSCALL(SYS_poll),
+        ALLOW_SYSCALL(SYS_ppoll),
+        ALLOW_SYSCALL(SYS_epoll_create1),
+        ALLOW_SYSCALL(SYS_epoll_ctl),
+        ALLOW_SYSCALL(SYS_epoll_wait),
+        ALLOW_SYSCALL(SYS_epoll_pwait),
+        ALLOW_SYSCALL(SYS_eventfd2),
+        ALLOW_SYSCALL(SYS_socket),
+        ALLOW_SYSCALL(SYS_bind),
+        ALLOW_SYSCALL(SYS_listen),
+        ALLOW_SYSCALL(SYS_accept4),
+        ALLOW_SYSCALL(SYS_connect),
+        ALLOW_SYSCALL(SYS_sendmsg),
+        ALLOW_SYSCALL(SYS_recvmsg),
+        ALLOW_SYSCALL(SYS_sendto),
+        ALLOW_SYSCALL(SYS_recvfrom),
+        ALLOW_SYSCALL(SYS_setsockopt),
+        ALLOW_SYSCALL(SYS_getsockopt),
+        ALLOW_SYSCALL(SYS_shutdown),
+        // Threading, futex, signals (vCPU kick/pause), clocks
+        ALLOW_SYSCALL(SYS_futex),
+        ALLOW_SYSCALL(SYS_clone),
+        ALLOW_SYSCALL(SYS_clone3),
+        ALLOW_SYSCALL(SYS_set_robust_list),
+        ALLOW_SYSCALL(SYS_rseq),
+        ALLOW_SYSCALL(SYS_rt_sigaction),
+        ALLOW_SYSCALL(SYS_rt_sigprocmask),
+        ALLOW_SYSCALL(SYS_rt_sigreturn),
+        ALLOW_SYSCALL(SYS_sigaltstack),
+        ALLOW_SYSCALL(SYS_tgkill),
+        ALLOW_SYSCALL(SYS_getpid),
+        ALLOW_SYSCALL(SYS_gettid),
+        ALLOW_SYSCALL(SYS_clock_gettime),
+        ALLOW_SYSCALL(SYS_clock_nanosleep),
+        ALLOW_SYSCALL(SYS_nanosleep),
+        ALLOW_SYSCALL(SYS_sched_yield),
+        ALLOW_SYSCALL(SYS_sched_getaffinity),
+        ALLOW_SYSCALL(SYS_prctl),
+        ALLOW_SYSCALL(SYS_getrandom),
+        ALLOW_SYSCALL(SYS_exit),
+        ALLOW_SYSCALL(SYS_exit_group),
+        // Default deny everything else (execve, fork, ptrace, mount, bpf, kexec, etc.)
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
     };
     struct sock_fprog prog = {
         .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),

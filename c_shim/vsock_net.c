@@ -129,3 +129,20 @@ int32_t bhv_unix_send_with_fd(int32_t sock_fd, const uint8_t *msg, uint64_t msg_
 void bhv_sleep_ms(uint32_t ms) {
     usleep(ms * 1000U);
 }
+
+// Block in kernel poll() on up to 64 FDs until readable or timeout_ms expires
+int32_t bhv_poll_fds(const int32_t *fds, uint32_t count, int32_t timeout_ms) {
+    if (count == 0) {
+        usleep((useconds_t)(timeout_ms * 1000));
+        return 0;
+    }
+    if (count > 64) count = 64;
+    struct pollfd pfds[64];
+    for (uint32_t i = 0; i < count; i++) {
+        pfds[i].fd = fds[i];
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    int r = poll(pfds, count, timeout_ms);
+    return (r < 0) ? 0 : (int32_t)r;
+}

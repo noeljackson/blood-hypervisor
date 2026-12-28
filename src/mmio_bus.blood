@@ -55,7 +55,7 @@ pub fn MmioBus.cmdline_suffix(bus: MmioBus) -> str {
     out
 }
 
-pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> {
+pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> needs { KvmShim } {
     if gpa < VIRTIO_MMIO_BASE_GPA { return .None }
     let rel = gpa - VIRTIO_MMIO_BASE_GPA
     let slot = rel / VIRTIO_MMIO_STRIDE
@@ -124,6 +124,19 @@ pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u6
     false
 }
 
+pub fn MmioBus.vsock_poll_fds(bus: MmioBus) -> Vec<i32> {
+    let fds: Vec<i32> = Vec.new()
+    if bus.vsock is .Some(vs) {
+        if vs.listen_fd >= 0i32 { fds.push(vs.listen_fd) }
+        let i = 0u64
+        while i < vs.conns.len() {
+            if vs.conns[i].fd >= 0i32 { fds.push(vs.conns[i].fd) }
+            i += 1u64
+        }
+    }
+    fds
+}
+
 pub fn MmioBus.poll_vsock(mut bus: MmioBus, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
     let opt_vs = std.mem.take(mut bus.vsock)
     if opt_vs is .Some(vs) {
@@ -181,7 +194,12 @@ pub fn MmioBus.save_to_snapshot(bus: MmioBus) needs { KvmShim } {
     let i = 0u64
     while i < bus.disks.len() {
         let d = bus.disks[i]
-        save_mmio_and_vq(slot, d.mmio, .Some(d.queue), .None, .None)
+        let q = d.queue
+        if d.fast_active {
+            q.next_avail = KvmShim.blk_fast_get_next_avail(d.slot)
+            q.next_used = KvmShim.blk_fast_get_next_used(d.slot)
+        }
+        save_mmio_and_vq(slot, d.mmio, .Some(q), .None, .None)
         slot += 1u32
         i += 1u64
     }

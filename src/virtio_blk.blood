@@ -21,6 +21,8 @@ pub struct DiskSpec {
 }
 
 pub struct VirtioBlk {
+    pub slot: u32,
+    pub fast_active: bool,
     pub mmio: VirtioMmioState,
     pub queue: VirtQueue,
     pub fd: i32,
@@ -31,7 +33,7 @@ pub struct VirtioBlk {
     pub path: str,
 }
 
-pub fn VirtioBlk.open(spec: DiskSpec, irq: u32) -> VirtioBlk needs { KvmShim } fails { std.os.Errno } {
+pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { KvmShim } fails { std.os.Errno } {
     let ro_flag = if spec.readonly { 1u32 } else { 0u32 }
     let dir_flag = if spec.direct { 1u32 } else { 0u32 }
     let fd = provide { std.mem.Arena } {
@@ -42,6 +44,8 @@ pub fn VirtioBlk.open(spec: DiskSpec, irq: u32) -> VirtioBlk needs { KvmShim } f
     let sectors = if fsize > 0i64 { fsize.to_u64() / 512u64 } else { 0u64 }
     let feats = VIRTIO_BLK_F_FLUSH | (if spec.readonly { VIRTIO_BLK_F_RO } else { 0u64 })
     VirtioBlk {
+        slot,
+        fast_active: false,
         mmio: VirtioMmioState.new(VIRTIO_ID_BLK, irq, feats),
         queue: VirtQueue.new(256u16),
         fd,
@@ -70,12 +74,16 @@ pub fn VirtioBlk.read_config(blk: VirtioBlk, off: u64, len: u64) -> u64 {
     val
 }
 
-pub fn VirtioBlk.mmio_read(blk: VirtioBlk, off: u64, len: u64) -> u64 {
+pub fn VirtioBlk.mmio_read(blk: VirtioBlk, off: u64, len: u64) -> u64 needs { KvmShim } {
     if off >= VIRTIO_MMIO_CONFIG_BASE {
         return blk.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
     }
     let qs = [blk.queue]
-    blk.mmio.read_reg(off, qs).to_u64()
+    let v = blk.mmio.read_reg(off, qs)
+    if off == VIRTIO_MMIO_INTERRUPT_STATUS && blk.fast_active {
+        return (v | KvmShim.blk_fast_irq_status(blk.slot)).to_u64()
+    }
+    v.to_u64()
 }
 
 pub fn VirtioBlk.mmio_write(
@@ -86,10 +94,29 @@ pub fn VirtioBlk.mmio_write(
     val: u32,
 ) needs { KvmShim } {
     if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    if off == VIRTIO_MMIO_INTERRUPT_ACK && blk.fast_active {
+        KvmShim.blk_fast_irq_ack(blk.slot, val)
+    }
     let qs = [blk.queue]
     let notify = blk.mmio.write_reg(off, val, mut qs)
     blk.queue = qs[0u64]
-    if notify is .Some(_) {
+    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 && !blk.fast_active {
+        let mmio_gpa = VIRTIO_MMIO_BASE_GPA + blk.slot.to_u64() * VIRTIO_MMIO_STRIDE
+        let ro = if blk.readonly { 1u32 } else { 0u32 }
+        let ok = provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(blk.serial) ?? c""
+            KvmShim.blk_fast_activate(
+                blk.slot, vm_fd, blk.fd, blk.mmio.irq, ro,
+                mem.base, mem.size, mmio_gpa,
+                blk.queue.desc_gpa, blk.queue.avail_gpa, blk.queue.used_gpa,
+                blk.queue.size, blk.queue.next_avail, blk.queue.next_used, cs
+            )
+        }
+        if ok == 0i32 {
+            blk.fast_active = true
+        }
+    }
+    if notify is .Some(_) && !blk.fast_active {
         blk.process_queue(vm_fd, mem)
     }
 }
@@ -132,45 +159,32 @@ priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u3
     let status = VIRTIO_BLK_S_OK
     let bytes_written = 1u32 // status byte
 
-    if req_type == VIRTIO_BLK_T_IN {
-        let file_off = sector * 512u64
-        let i = 0u64
-        while i < data_count {
-            let d = descs[i]
-            let dlen = d.len.to_u64()
-            if d.addr + dlen > mem.size {
-                status = VIRTIO_BLK_S_IOERR
-                break
-            }
-            let n = KvmShim.pread_to_guest(blk.fd, mem.base, d.addr, dlen, file_off)
-            if n < 0i64 {
-                status = VIRTIO_BLK_S_IOERR
-                break
-            }
-            file_off += dlen
-            bytes_written += d.len
-            i += 1u64
-        }
-    } else if req_type == VIRTIO_BLK_T_OUT {
-        if blk.readonly {
+    if req_type == VIRTIO_BLK_T_IN || req_type == VIRTIO_BLK_T_OUT {
+        if req_type == VIRTIO_BLK_T_OUT && blk.readonly {
             status = VIRTIO_BLK_S_IOERR
-        } else {
+        } else if data_count > 0u64 {
             let file_off = sector * 512u64
+            let gpas: Vec<u64> = Vec.new()
+            let lens: Vec<u32> = Vec.new()
+            let total_len = 0u32
             let i = 0u64
             while i < data_count {
                 let d = descs[i]
-                let dlen = d.len.to_u64()
-                if d.addr + dlen > mem.size {
-                    status = VIRTIO_BLK_S_IOERR
-                    break
-                }
-                let n = KvmShim.pwrite_from_guest(blk.fd, mem.base, d.addr, dlen, file_off)
-                if n < 0i64 {
-                    status = VIRTIO_BLK_S_IOERR
-                    break
-                }
-                file_off += dlen
+                gpas.push(d.addr)
+                lens.push(d.len)
+                total_len += d.len
                 i += 1u64
+            }
+            let is_w = if req_type == VIRTIO_BLK_T_OUT { 1u32 } else { 0u32 }
+            let n = KvmShim.blk_rw_iov(
+                blk.fd, mem.base, mem.size,
+                gpas.view_of(), lens.view_of(), data_count.to_u32(),
+                file_off, is_w
+            )
+            if n < 0i64 {
+                status = VIRTIO_BLK_S_IOERR
+            } else if req_type == VIRTIO_BLK_T_IN {
+                bytes_written += total_len
             }
         }
     } else if req_type == VIRTIO_BLK_T_FLUSH {

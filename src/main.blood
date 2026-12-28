@@ -267,13 +267,19 @@ priv fn vsock_poller_loop(move arg: VsockPollArg) -> u64 needs { KvmShim } {
     let ticks = 0u64
     loop {
         if KvmShim.is_shutdown() != 0u32 { break }
+        if KvmShim.is_paused() != 0u32 {
+            KvmShim.sleep_ms(5u32)
+            continue
+        }
+        let fds = std.sync.Shared.with_mutex(arg.mmio) { bus => bus.vsock_poll_fds() }
+        let _ = KvmShim.poll_fds(fds.view_of(), fds.len().to_u32(), 5i32)
+        if KvmShim.is_shutdown() != 0u32 { break }
         if KvmShim.is_paused() == 0u32 {
             std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
                 bus.poll_vsock(arg.vm_fd, arg.guest_mem)
             }
             ticks += 1u64
         }
-        KvmShim.sleep_ms(2u32)
     }
     ticks
 }
@@ -563,8 +569,9 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let mmio_bus = MmioBus.new()
     let d_idx = 0u64
     while d_idx < cfg.disks.len() {
-        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
-        let blk = VirtioBlk.open(cfg.disks[d_idx], irq)?
+        let slot = mmio_bus.total_slots().to_u32()
+        let irq = VIRTIO_MMIO_BASE_IRQ + slot
+        let blk = VirtioBlk.open(cfg.disks[d_idx], slot, irq)?
         mmio_bus.disks.push(move blk)
         d_idx += 1u64
     }
