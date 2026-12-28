@@ -531,7 +531,9 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let memfd = -1i32
     let used_cow_restore = false
     let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.prewarm_restore {
-        .Some(std.ffi.MutPtr.null())
+        // Pre-allocate anonymous VA range + register KVM memslot at startup so PUT /api/v1/vm.restore
+        // can remap memory-ranges in-place via MAP_FIXED with ZERO KVM_SET_USER_MEMORY_REGION ioctl!
+        KvmShim.mmap_anon(mem_size)
     } else if cfg.restore_dir is .Some(rdir) && !cfg.shared_memory {
         used_cow_restore = true
         let mem_path = "$rdir/memory-ranges"
@@ -556,33 +558,29 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         fail BootError.OutOfMemory
     }
     defer {
-        if !cfg.prewarm_restore {
-            let _ = KvmShim.munmap(ram_ptr, mem_size)
-        }
+        let _ = KvmShim.munmap(ram_ptr, mem_size)
     }
 
-    if !cfg.prewarm_restore {
-        let low_limit = 0xc0000000u64 // 3 GiB PCI/MMIO hole
-        let low_size = if mem_size <= low_limit { mem_size } else { low_limit }
-        let mem_region0 = KvmUserspaceMemoryRegion {
-            slot: 0u32,
+    let low_limit = 0xc0000000u64 // 3 GiB PCI/MMIO hole
+    let low_size = if mem_size <= low_limit { mem_size } else { low_limit }
+    let mem_region0 = KvmUserspaceMemoryRegion {
+        slot: 0u32,
+        flags: 0u32,
+        guest_phys_addr: 0u64,
+        memory_size: low_size,
+        userspace_addr: ram_ptr.raw(),
+    }
+    let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region0)?
+    if mem_size > low_limit {
+        let high_size = mem_size - low_limit
+        let mem_region1 = KvmUserspaceMemoryRegion {
+            slot: 1u32,
             flags: 0u32,
-            guest_phys_addr: 0u64,
-            memory_size: low_size,
-            userspace_addr: ram_ptr.raw(),
+            guest_phys_addr: 0x100000000u64,
+            memory_size: high_size,
+            userspace_addr: ram_ptr.raw() + low_limit,
         }
-        let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region0)?
-        if mem_size > low_limit {
-            let high_size = mem_size - low_limit
-            let mem_region1 = KvmUserspaceMemoryRegion {
-                slot: 1u32,
-                flags: 0u32,
-                guest_phys_addr: 0x100000000u64,
-                memory_size: high_size,
-                userspace_addr: ram_ptr.raw() + low_limit,
-            }
-            let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
-        }
+        let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
     }
 
     let _ = KvmShim.init_vm_x86(vm_fd)?

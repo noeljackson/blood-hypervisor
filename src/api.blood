@@ -57,13 +57,14 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
     let buf = std.Vec.zeroed_u8(16384u64)
     let got = 0u64
     let tries = 0u32
+    let cfds = [cfd]
     while got < 16384u64 && tries < 50u32 {
         let r = KvmShim.fd_read_nb(cfd, mut buf.view_of_mut(), 16384u64)
         if r > 0i64 {
             got = r.to_u64()
             break
         } else if r == -1i64 {
-            KvmShim.sleep_ms(2u32)
+            let _ = KvmShim.poll_fds(cfds, 1u32, 20i32)
             tries += 1u32
         } else {
             break
@@ -186,7 +187,7 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
         let ok = provide { std.mem.Arena } {
             let cs = std.ffi.CStr.from_str(state_path) ?? c""
             let cm = std.ffi.CStr.from_str(mem_path) ?? c""
-            KvmShim.prewarm_restore_now(arg.vm_fd, arg.vcpus, arg.guest_mem.size, cs, cm)
+            KvmShim.prewarm_restore_now(arg.vm_fd, arg.vcpus, arg.guest_mem.base, arg.guest_mem.size, cs, cm)
         }
         if ok == 0i32 {
             std.sync.Shared.with_mutex(arg.mmio) { mut bus =>

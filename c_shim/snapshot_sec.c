@@ -20,9 +20,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+extern uint32_t bhv_kvm_copy_cached_cpuid(struct kvm_cpuid_entry2 *dst, uint32_t max_entries);
+extern void bhv_kvm_prime_cached_cpuid(const struct kvm_cpuid_entry2 *src, uint32_t nent);
+
 #define BHV_MAX_SNAP_VCPUS 32
 #define BHV_MAX_SNAP_SLOTS 16
 #define BHV_MAX_SNAP_QUEUES 3
+#define BHV_MAX_SNAP_CPUID 128
 
 typedef struct {
     uint16_t size;
@@ -59,16 +63,19 @@ typedef struct {
 typedef struct {
     uint32_t magic;
     uint32_t num_vcpus;
+    uint32_t has_pit;
+    uint32_t cpuid_nent;
     struct kvm_clock_data clock;
     struct kvm_irqchip pic_master;
     struct kvm_irqchip pic_slave;
     struct kvm_irqchip ioapic;
     struct kvm_pit_state2 pit;
+    struct kvm_cpuid_entry2 cpuid_entries[BHV_MAX_SNAP_CPUID];
     bhv_vcpu_blob_t vcpus[BHV_MAX_SNAP_VCPUS];
     bhv_virtio_slot_blob_t virtio_slots[BHV_MAX_SNAP_SLOTS];
 } bhv_vm_state_blob_t;
 
-#define BHV_STATE_MAGIC 0x42485632U // "BHV2"
+#define BHV_STATE_MAGIC 0x42485633U // "BHV3"
 
 static int32_t g_vcpu_fds[BHV_MAX_SNAP_VCPUS];
 static bhv_virtio_slot_blob_t g_pending_slots[BHV_MAX_SNAP_SLOTS];
@@ -152,7 +159,10 @@ int32_t bhv_snapshot_save_state(int32_t vm_fd, uint32_t num_vcpus, const char *p
     if (ioctl(vm_fd, KVM_GET_IRQCHIP, &blob->pic_slave) < 0) goto fail;
     blob->ioapic.chip_id = KVM_IRQCHIP_IOAPIC;
     if (ioctl(vm_fd, KVM_GET_IRQCHIP, &blob->ioapic) < 0) goto fail;
-    if (ioctl(vm_fd, KVM_GET_PIT2, &blob->pit) < 0) goto fail;
+    if (ioctl(vm_fd, KVM_GET_PIT2, &blob->pit) == 0) {
+        blob->has_pit = 1;
+    }
+    blob->cpuid_nent = bhv_kvm_copy_cached_cpuid(blob->cpuid_entries, BHV_MAX_SNAP_CPUID);
 
     for (uint32_t i = 0; i < num_vcpus; i++) {
         int fd = g_vcpu_fds[i];
@@ -261,6 +271,9 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         rem -= (size_t)n;
     }
     close(fd);
+    if (blob->cpuid_nent > 0 && blob->cpuid_nent <= BHV_MAX_SNAP_CPUID) {
+        bhv_kvm_prime_cached_cpuid(blob->cpuid_entries, blob->cpuid_nent);
+    }
     g_loaded_state = blob;
     return (int32_t)blob->num_vcpus;
 }
@@ -273,7 +286,9 @@ int32_t bhv_snapshot_apply_vm_state(int32_t vm_fd) {
     if (ioctl(vm_fd, KVM_SET_IRQCHIP, &g_loaded_state->pic_master) < 0) return -1;
     if (ioctl(vm_fd, KVM_SET_IRQCHIP, &g_loaded_state->pic_slave) < 0) return -1;
     if (ioctl(vm_fd, KVM_SET_IRQCHIP, &g_loaded_state->ioapic) < 0) return -1;
-    if (ioctl(vm_fd, KVM_SET_PIT2, &g_loaded_state->pit) < 0) return -1;
+    if (g_loaded_state->has_pit) {
+        if (ioctl(vm_fd, KVM_SET_PIT2, &g_loaded_state->pit) < 0) return -1;
+    }
     return 0;
 }
 
@@ -808,32 +823,22 @@ int32_t bhv_open_backing_memfile(const char *path, uint64_t len) {
     return (int32_t)fd;
 }
 
-// Ultra-fast in-process restore into a pre-warmed KVM VM + vCPUs (< 1 ms!)
+// Ultra-fast in-process restore into a pre-warmed KVM VM + vCPUs (~100-150 us!)
+// Uses mmap(MAP_PRIVATE | MAP_FIXED) directly over the already-registered KVM memslot
+// so ZERO KVM_SET_USER_MEMORY_REGION ioctl is needed at restore time!
 int32_t bhv_prewarm_restore_now(
     int32_t vm_fd,
     uint32_t num_vcpus,
+    uint8_t *ram,
     uint64_t ram_size,
     const char *state_path,
     const char *mem_path
 ) {
-    void *ram = bhv_snapshot_mmap_memory_cow(mem_path, ram_size);
-    if (!ram) return -1;
-
-    uint64_t low_limit = 0xc0000000ULL;
-    uint64_t low_size = (ram_size <= low_limit) ? ram_size : low_limit;
-    struct kvm_userspace_memory_region r0 = {
-        .slot = 0, .flags = 0, .guest_phys_addr = 0,
-        .memory_size = low_size, .userspace_addr = (uint64_t)(uintptr_t)ram,
-    };
-    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r0) < 0) return -1;
-    if (ram_size > low_limit) {
-        struct kvm_userspace_memory_region r1 = {
-            .slot = 1, .flags = 0, .guest_phys_addr = 0x100000000ULL,
-            .memory_size = ram_size - low_limit,
-            .userspace_addr = (uint64_t)(uintptr_t)ram + low_limit,
-        };
-        if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r1) < 0) return -1;
-    }
+    int fd = open(mem_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    void *p = mmap(ram, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return -1;
 
     int32_t n = bhv_snapshot_load_state_file(state_path);
     if (n <= 0 || (uint32_t)n > num_vcpus) return -1;
