@@ -1,7 +1,10 @@
 namespace blood_hypervisor
 
-const VIRTIO_BLK_F_RO: u64    = 1u64 << 5u64
-const VIRTIO_BLK_F_FLUSH: u64 = 1u64 << 9u64
+const VIRTIO_BLK_F_SIZE_MAX: u64       = 1u64 << 1u64
+const VIRTIO_BLK_F_SEG_MAX: u64        = 1u64 << 2u64
+const VIRTIO_BLK_F_RO: u64             = 1u64 << 5u64
+const VIRTIO_BLK_F_FLUSH: u64          = 1u64 << 9u64
+const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1u64 << 28u64
 
 const VIRTIO_BLK_T_IN: u32     = 0u32
 const VIRTIO_BLK_T_OUT: u32    = 1u32
@@ -42,12 +45,16 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
     }
     let fsize = KvmShim.file_size(fd)
     let sectors = if fsize > 0i64 { fsize.to_u64() / 512u64 } else { 0u64 }
-    let feats = VIRTIO_BLK_F_FLUSH | (if spec.readonly { VIRTIO_BLK_F_RO } else { 0u64 })
+    let feats = VIRTIO_BLK_F_SIZE_MAX
+        | VIRTIO_BLK_F_SEG_MAX
+        | VIRTIO_BLK_F_FLUSH
+        | VIRTIO_RING_F_INDIRECT_DESC
+        | (if spec.readonly { VIRTIO_BLK_F_RO } else { 0u64 })
     VirtioBlk {
         slot,
         fast_active: false,
         mmio: VirtioMmioState.new(VIRTIO_ID_BLK, irq, feats),
-        queue: VirtQueue.new(256u16),
+        queue: VirtQueue.new(512u16),
         fd,
         num_sectors: sectors,
         readonly: spec.readonly,
@@ -58,13 +65,22 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
 }
 
 pub fn VirtioBlk.read_config(blk: VirtioBlk, off: u64, len: u64) -> u64 {
-    // Config space byte 0..7 = capacity (u64 LE in 512B sectors)
+    // Virtio-blk config space (spec 5.2.4):
+    //   0..7:  capacity (u64 LE in 512B sectors)
+    //   8..11: size_max (u32 LE = 1 MiB)
+    //  12..15: seg_max  (u32 LE = 254)
+    let size_max = 1048576u64
+    let seg_max = 254u64
     let val = 0u64
     let i = 0u64
     while i < len && i < 8u64 {
         let pos = off + i
         let b: u64 = if pos < 8u64 {
             (blk.num_sectors >> (pos * 8u64)) & 0xffu64
+        } else if pos < 12u64 {
+            (size_max >> ((pos - 8u64) * 8u64)) & 0xffu64
+        } else if pos < 16u64 {
+            (seg_max >> ((pos - 12u64) * 8u64)) & 0xffu64
         } else {
             0u64
         }

@@ -520,9 +520,8 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let vm_fd = KvmShim.ioctl_val(kvm_fd, KVM_CREATE_VM, 0u64)?
     defer KvmShim.close(vm_fd)
 
-    let _ = KvmShim.init_vm_x86(vm_fd)?
-
-    // Allocate guest RAM:
+    // Allocate guest RAM and register KVM memslots BEFORE init_vm_x86 (IRQCHIP/PIT2/TSS)
+    // so kvm_set_memslot avoids synchronize_srcu_expedited (~0.05ms vs ~7.3ms!).
     // - On --prewarm-restore: defer RAM mmap until PUT /api/v1/vm.restore
     // - On --restore (non-shared): CoW demand-paged MAP_PRIVATE directly over memory-ranges
     // - On --memory ...,file=<path>: file-backed MAP_SHARED (enables O(1) FICLONE reflink snapshots!)
@@ -585,6 +584,8 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
         }
     }
+
+    let _ = KvmShim.init_vm_x86(vm_fd)?
 
     if cfg.serial_file is .Some(sf) {
         let _ = provide { std.mem.Arena } {

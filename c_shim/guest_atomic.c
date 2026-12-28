@@ -7,74 +7,78 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+static inline uint64_t gpa_to_off(uint64_t gpa) {
+    return (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+}
+
 uint16_t bhv_atomic_load_u16_acq_at(const uint8_t *base, uint64_t off) {
-    return atomic_load_explicit((const _Atomic uint16_t *)(base + off), memory_order_acquire);
+    return atomic_load_explicit((const _Atomic uint16_t *)(base + gpa_to_off(off)), memory_order_acquire);
 }
 
 void bhv_atomic_store_u16_rel_at(uint8_t *base, uint64_t off, uint16_t val) {
-    atomic_store_explicit((_Atomic uint16_t *)(base + off), val, memory_order_release);
+    atomic_store_explicit((_Atomic uint16_t *)(base + gpa_to_off(off)), val, memory_order_release);
 }
 
 uint32_t bhv_atomic_load_u32_acq_at(const uint8_t *base, uint64_t off) {
-    return atomic_load_explicit((const _Atomic uint32_t *)(base + off), memory_order_acquire);
+    return atomic_load_explicit((const _Atomic uint32_t *)(base + gpa_to_off(off)), memory_order_acquire);
 }
 
 void bhv_atomic_store_u32_rel_at(uint8_t *base, uint64_t off, uint32_t val) {
-    atomic_store_explicit((_Atomic uint32_t *)(base + off), val, memory_order_release);
+    atomic_store_explicit((_Atomic uint32_t *)(base + gpa_to_off(off)), val, memory_order_release);
 }
 
 uint64_t bhv_atomic_load_u64_acq_at(const uint8_t *base, uint64_t off) {
-    return atomic_load_explicit((const _Atomic uint64_t *)(base + off), memory_order_acquire);
+    return atomic_load_explicit((const _Atomic uint64_t *)(base + gpa_to_off(off)), memory_order_acquire);
 }
 
 void bhv_atomic_store_u64_rel_at(uint8_t *base, uint64_t off, uint64_t val) {
-    atomic_store_explicit((_Atomic uint64_t *)(base + off), val, memory_order_release);
+    atomic_store_explicit((_Atomic uint64_t *)(base + gpa_to_off(off)), val, memory_order_release);
 }
 
 void bhv_memcpy_from_guest_at(uint8_t *dst, const uint8_t *base, uint64_t off, uint64_t len) {
     if (len > 0) {
-        memcpy(dst, base + off, (size_t)len);
+        memcpy(dst, base + gpa_to_off(off), (size_t)len);
     }
 }
 
 void bhv_memcpy_to_guest_at(uint8_t *base, uint64_t off, const uint8_t *src, uint64_t len) {
     if (len > 0) {
-        memcpy(base + off, src, (size_t)len);
+        memcpy(base + gpa_to_off(off), src, (size_t)len);
     }
 }
 
 uint8_t bhv_ptr_read_u8(const uint8_t *base, uint64_t off) {
-    return base[off];
+    return base[gpa_to_off(off)];
 }
 
 void bhv_ptr_write_u8(uint8_t *base, uint64_t off, uint8_t val) {
-    base[off] = val;
+    base[gpa_to_off(off)] = val;
 }
 
 uint16_t bhv_ptr_read_u16_le(const uint8_t *base, uint64_t off) {
     uint16_t v;
-    memcpy(&v, base + off, sizeof(v));
+    memcpy(&v, base + gpa_to_off(off), sizeof(v));
     return v;
 }
 
 uint32_t bhv_ptr_read_u32_le(const uint8_t *base, uint64_t off) {
     uint32_t v;
-    memcpy(&v, base + off, sizeof(v));
+    memcpy(&v, base + gpa_to_off(off), sizeof(v));
     return v;
 }
 
 uint64_t bhv_ptr_read_u64_le(const uint8_t *base, uint64_t off) {
     uint64_t v;
-    memcpy(&v, base + off, sizeof(v));
+    memcpy(&v, base + gpa_to_off(off), sizeof(v));
     return v;
 }
 
 void bhv_ptr_write_u32_le(uint8_t *base, uint64_t off, uint32_t val) {
-    memcpy(base + off, &val, sizeof(val));
+    memcpy(base + gpa_to_off(off), &val, sizeof(val));
 }
 
 void bhv_ptr_write_u64_le(uint8_t *base, uint64_t off, uint64_t val) {
-    memcpy(base + off, &val, sizeof(val));
+    memcpy(base + gpa_to_off(off), &val, sizeof(val));
 }
 
 int32_t bhv_open_disk(const char *path, uint32_t readonly, uint32_t direct) {
@@ -127,7 +131,7 @@ int32_t bhv_fdatasync(int32_t fd) {
 }
 
 int64_t bhv_read_fd_to_guest(int32_t fd, uint8_t *guest_base, uint64_t gpa, uint64_t len) {
-    ssize_t n = read(fd, guest_base + gpa, (size_t)len);
+    ssize_t n = read(fd, guest_base + gpa_to_off(gpa), (size_t)len);
     return (n < 0) ? -1 : (int64_t)n;
 }
 
@@ -147,8 +151,9 @@ int64_t bhv_blk_rw_iov(
     struct iovec iov[128];
     uint64_t total = 0;
     for (uint32_t i = 0; i < count; i++) {
-        if (gpas[i] > mem_size || (uint64_t)lens[i] > mem_size - gpas[i]) return -1;
-        iov[i].iov_base = guest_base + gpas[i];
+        uint64_t off = gpa_to_off(gpas[i]);
+        if (off > mem_size || (uint64_t)lens[i] > mem_size - off) return -1;
+        iov[i].iov_base = guest_base + off;
         iov[i].iov_len = (size_t)lens[i];
         total += (uint64_t)lens[i];
     }

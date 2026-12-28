@@ -19,6 +19,7 @@ extern uint32_t bhv_is_paused(void);
 
 #define BHV_MAX_FAST_BLK 8
 #define VRING_DESC_F_NEXT 1U
+#define VRING_DESC_F_INDIRECT 4U
 #define VIRTIO_BLK_T_IN 0U
 #define VIRTIO_BLK_T_OUT 1U
 #define VIRTIO_BLK_T_FLUSH 4U
@@ -65,13 +66,31 @@ static inline void st_u32_rel(uint8_t *p, uint32_t v) {
 
 static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     if (head >= b->qsize) return 0;
-    uint64_t h_off = gpa_to_off(b->desc_gpa) + (uint64_t)head * 16ULL;
+    uint64_t tbl_off = gpa_to_off(b->desc_gpa);
+    uint32_t tbl_count = b->qsize;
+    uint16_t cur_idx = head;
+
+    uint64_t h_off = tbl_off + (uint64_t)cur_idx * 16ULL;
     if (h_off + 16ULL > b->mem_size) return 0;
     uint64_t h_addr; uint32_t h_len; uint16_t h_flags, h_next;
     memcpy(&h_addr, b->ram + h_off, 8);
     memcpy(&h_len,  b->ram + h_off + 8, 4);
     memcpy(&h_flags,b->ram + h_off + 12, 2);
     memcpy(&h_next, b->ram + h_off + 14, 2);
+
+    // Support VIRTIO_RING_F_INDIRECT_DESC: descriptor points to an indirect descriptor table
+    if (h_flags & VRING_DESC_F_INDIRECT) {
+        uint64_t ind_off = gpa_to_off(h_addr);
+        if (h_len < 32U || (h_len & 15U) != 0 || ind_off + h_len > b->mem_size) return 0;
+        tbl_off = ind_off;
+        tbl_count = h_len / 16U;
+        cur_idx = 0;
+        memcpy(&h_addr, b->ram + tbl_off, 8);
+        memcpy(&h_len,  b->ram + tbl_off + 8, 4);
+        memcpy(&h_flags,b->ram + tbl_off + 12, 2);
+        memcpy(&h_next, b->ram + tbl_off + 14, 2);
+    }
+
     uint64_t h_hva = gpa_to_off(h_addr);
     if (h_len < 16U || h_hva + 16ULL > b->mem_size) return 0;
 
@@ -79,7 +98,7 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     memcpy(&req_type, b->ram + h_hva, 4);
     memcpy(&sector,   b->ram + h_hva + 8, 8);
 
-    struct iovec iov[128];
+    struct iovec iov[512];
     uint32_t niov = 0;
     uint64_t status_off = b->mem_size;
     uint32_t total_data = 0;
@@ -87,9 +106,9 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     uint16_t flags = h_flags;
     uint16_t next = h_next;
     uint32_t steps = 0;
-    while ((flags & VRING_DESC_F_NEXT) && steps < 129) {
-        if (next >= b->qsize) return 0;
-        uint64_t d_off = gpa_to_off(b->desc_gpa) + (uint64_t)next * 16ULL;
+    while ((flags & VRING_DESC_F_NEXT) && steps < 513) {
+        if (next >= tbl_count) return 0;
+        uint64_t d_off = tbl_off + (uint64_t)next * 16ULL;
         if (d_off + 16ULL > b->mem_size) return 0;
         uint64_t d_addr; uint32_t d_len; uint16_t d_flags, d_next;
         memcpy(&d_addr, b->ram + d_off, 8);
@@ -102,10 +121,16 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
             status_off = d_hva;
             break;
         }
-        if (niov < 128 && d_hva <= b->mem_size && (uint64_t)d_len <= b->mem_size - d_hva) {
-            iov[niov].iov_base = b->ram + d_hva;
-            iov[niov].iov_len = (size_t)d_len;
-            niov++;
+        if (d_hva <= b->mem_size && (uint64_t)d_len <= b->mem_size - d_hva) {
+            uint8_t *base = b->ram + d_hva;
+            // Coalesce contiguous guest-RAM segments to reduce iovec count & memcpy calls
+            if (niov > 0 && ((uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len) == base) {
+                iov[niov - 1].iov_len += (size_t)d_len;
+            } else if (niov < 512) {
+                iov[niov].iov_base = base;
+                iov[niov].iov_len = (size_t)d_len;
+                niov++;
+            }
             total_data += d_len;
         }
         flags = d_flags;
@@ -134,16 +159,11 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
         if (b->readonly) {
             status = 1;
         } else if (niov > 0) {
-            if (b->disk_map && file_off + total_data <= b->disk_size) {
-                uint64_t cur = file_off;
-                for (uint32_t i = 0; i < niov; i++) {
-                    memcpy(b->disk_map + cur, iov[i].iov_base, iov[i].iov_len);
-                    cur += iov[i].iov_len;
-                }
-            } else {
-                ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
-                if (n < 0) status = 1;
-            }
+            // pwritev allocates contiguous extents/shmem pages in a single syscall instead of
+            // triggering per-4KiB page faults on sparse mmap files, while staying coherent
+            // with zero-syscall mmap reads.
+            ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
+            if (n < 0) status = 1;
         }
     } else if (req_type == VIRTIO_BLK_T_FLUSH) {
         if (!b->readonly) {
