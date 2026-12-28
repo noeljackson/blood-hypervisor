@@ -236,3 +236,221 @@ priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u3
     }
     bytes_written
 }
+
+const VRING_DESC_F_INDIRECT: u16 = 4u16
+
+pub struct BlkWorkerArg {
+    pub slot: u32,
+    pub disk_fd: i32,
+    pub readonly: bool,
+    pub serial: str,
+    pub guest_mem: GuestMem,
+}
+
+priv fn handle_fast_req_blood(
+    slot: u32,
+    disk_fd: i32,
+    readonly: bool,
+    serial_bytes: [u8],
+    mem: GuestMem,
+    desc_gpa: u64,
+    qsize: u16,
+    disk_size: u64,
+    head: u16,
+    mut desc_buf: [u8],
+    mut hdr_buf: [u8],
+    mut gpas: [u64],
+    mut lens: [u32],
+) -> u32 needs { KvmShim } {
+    if head >= qsize { return 0u32 }
+    // Read the 16-byte head descriptor from guest RAM
+    if KvmShim.blk_read_guest(mem.base, mem.size, desc_gpa + head.to_u64() * 16u64, mut hdr_buf, 16u64) < 0i32 {
+        return 0u32
+    }
+    let h_addr = rd_u64_le(hdr_buf, 0u64)
+    let h_len = rd_u32_le(hdr_buf, 8u64)
+    let h_flags = rd_u16_le(hdr_buf, 12u64)
+    let h_next = rd_u16_le(hdr_buf, 14u64)
+
+    let use_indirect = false
+    let tbl_count = qsize.to_u32()
+    if (h_flags & VRING_DESC_F_INDIRECT) != 0u16 {
+        if h_len < 32u32 || (h_len & 15u32) != 0u32 || h_len.to_u64() > desc_buf.len() {
+            return 0u32
+        }
+        // Bulk-copy the entire indirect descriptor table into Blood buffer in one call
+        if KvmShim.blk_read_guest(mem.base, mem.size, h_addr, mut desc_buf, h_len.to_u64()) < 0i32 {
+            return 0u32
+        }
+        use_indirect = true
+        tbl_count = h_len / 16u32
+        h_addr = rd_u64_le(desc_buf, 0u64)
+        h_len = rd_u32_le(desc_buf, 8u64)
+        h_flags = rd_u16_le(desc_buf, 12u64)
+        h_next = rd_u16_le(desc_buf, 14u64)
+    }
+
+    if h_len < 16u32 { return 0u32 }
+    if KvmShim.blk_read_guest(mem.base, mem.size, h_addr, mut hdr_buf, 16u64) < 0i32 {
+        return 0u32
+    }
+    let req_type = rd_u32_le(hdr_buf, 0u64)
+    let sector = rd_u64_le(hdr_buf, 8u64)
+
+    let niov = 0u64
+    let status_gpa = 0u64
+    let has_status = false
+    let total_data = 0u64
+
+    let flags = h_flags
+    let next = h_next
+    let steps = 0u32
+    while (flags & VRING_DESC_F_NEXT) != 0u16 && steps < 513u32 {
+        if next.to_u32() >= tbl_count { return 0u32 }
+        let d_addr = 0u64
+        let d_len = 0u32
+        let d_flags = 0u16
+        let d_next = 0u16
+        if use_indirect {
+            let off = next.to_u64() * 16u64
+            d_addr = rd_u64_le(desc_buf, off)
+            d_len = rd_u32_le(desc_buf, off + 8u64)
+            d_flags = rd_u16_le(desc_buf, off + 12u64)
+            d_next = rd_u16_le(desc_buf, off + 14u64)
+        } else {
+            if KvmShim.blk_read_guest(mem.base, mem.size, desc_gpa + next.to_u64() * 16u64, mut hdr_buf, 16u64) < 0i32 {
+                return 0u32
+            }
+            d_addr = rd_u64_le(hdr_buf, 0u64)
+            d_len = rd_u32_le(hdr_buf, 8u64)
+            d_flags = rd_u16_le(hdr_buf, 12u64)
+            d_next = rd_u16_le(hdr_buf, 14u64)
+        }
+
+        if (d_flags & VRING_DESC_F_NEXT) == 0u16 {
+            if d_len >= 1u32 {
+                status_gpa = d_addr
+                has_status = true
+            }
+            break
+        }
+        if niov >= gpas.len() { return 0u32 }
+        gpas[niov] = d_addr
+        lens[niov] = d_len
+        niov += 1u64
+        total_data += d_len.to_u64()
+        flags = d_flags
+        next = d_next
+        steps += 1u32
+    }
+
+    let status = VIRTIO_BLK_S_OK
+    let written = 1u32
+    if req_type == VIRTIO_BLK_T_IN {
+        if sector > disk_size / 512u64 || total_data > disk_size - sector * 512u64 {
+            status = VIRTIO_BLK_S_IOERR
+        } else if niov > 0u64 {
+            let rc = KvmShim.blk_do_io(slot, mem.base, mem.size, gpas, lens, niov.to_u32(), sector * 512u64, 0u32)
+            if rc < 0i32 { status = VIRTIO_BLK_S_IOERR } else { written += total_data.to_u32() }
+        }
+    } else if req_type == VIRTIO_BLK_T_OUT {
+        if readonly || sector > disk_size / 512u64 || total_data > disk_size - sector * 512u64 {
+            status = VIRTIO_BLK_S_IOERR
+        } else if niov > 0u64 {
+            let rc = KvmShim.blk_do_io(slot, mem.base, mem.size, gpas, lens, niov.to_u32(), sector * 512u64, 1u32)
+            if rc < 0i32 { status = VIRTIO_BLK_S_IOERR }
+        }
+    } else if req_type == VIRTIO_BLK_T_FLUSH {
+        if !readonly {
+            if KvmShim.fdatasync(disk_fd) < 0i32 { status = VIRTIO_BLK_S_IOERR }
+        }
+    } else if req_type == VIRTIO_BLK_T_GET_ID {
+        if niov > 0u64 {
+            let cap = if lens[0u64].to_u64() < 20u64 { lens[0u64].to_u64() } else { 20u64 }
+            let copy_len = if serial_bytes.len() < cap { serial_bytes.len() } else { cap }
+            if KvmShim.test_gpa_checked(gpas[0u64], cap, mem.size) == 0i32 {
+                let j = 0u64
+                while j < cap {
+                    let b = if j < copy_len { serial_bytes[j] } else { 0u8 }
+                    KvmShim.ptr_write_u8(mem.base, gpas[0u64] + j, b)
+                    j += 1u64
+                }
+                written += cap.to_u32()
+            } else {
+                status = VIRTIO_BLK_S_IOERR
+            }
+        }
+    } else {
+        status = VIRTIO_BLK_S_UNSUPP
+    }
+
+    if has_status && KvmShim.test_gpa_checked(status_gpa, 1u64, mem.size) == 0i32 {
+        KvmShim.ptr_write_u8(mem.base, status_gpa, status)
+    }
+    written
+}
+
+// Pure Blood virtio-blk I/O worker thread (structured concurrency via std.sys.Thread.spawn).
+// Owns the entire virtqueue loop, INDIRECT_DESC parsing, and request dispatch in Blood.
+pub fn blk_worker_loop(arg: BlkWorkerArg) -> u64 needs { KvmShim } {
+    // Wait until guest activates this disk's virtqueue (QUEUE_READY=1) or VM shuts down
+    while KvmShim.blk_slot_is_active(arg.slot) == 0u32 {
+        if KvmShim.is_shutdown() != 0u32 { return 0u64 }
+        KvmShim.sleep_ms(1u32)
+    }
+
+    let desc_gpa = KvmShim.blk_slot_get_u64(arg.slot, 0u32)
+    let avail_gpa = KvmShim.blk_slot_get_u64(arg.slot, 1u32)
+    let used_gpa = KvmShim.blk_slot_get_u64(arg.slot, 2u32)
+    let qsize = KvmShim.blk_slot_get_u64(arg.slot, 3u32).to_u16()
+    let disk_size = KvmShim.blk_slot_get_u64(arg.slot, 4u32)
+    let na = KvmShim.blk_fast_get_next_avail(arg.slot)
+    let nu = KvmShim.blk_fast_get_next_used(arg.slot)
+    let serial_bytes = std.bytes.of_str(arg.serial)
+
+    // Stack-allocated scratch buffers (zero heap allocations on the I/O path)
+    let desc_buf = [0u8; 8192]
+    let hdr_buf = [0u8; 16]
+    let gpas = [0u64; 512]
+    let lens = [0u32; 512]
+
+    // Lock this Blood worker thread down to an 11-syscall Seccomp-BPF allowlist
+    let _ = KvmShim.seccomp_install_blk_thread()
+
+    let handled = 0u64
+    while KvmShim.is_shutdown() == 0u32 {
+        if KvmShim.is_paused() != 0u32 {
+            KvmShim.sleep_ms(1u32)
+            continue
+        }
+        if KvmShim.blk_wait_kick(arg.slot, 20i32) <= 0i32 {
+            continue
+        }
+        let did = false
+        loop {
+            let avail_idx = KvmShim.atomic_load_u16_acq_at(arg.guest_mem.base, avail_gpa + 2u64)
+            if avail_idx == na { break }
+            let ring_idx = (na % qsize).to_u64()
+            let head = KvmShim.atomic_load_u16_acq_at(arg.guest_mem.base, avail_gpa + 4u64 + ring_idx * 2u64)
+            na = na + 1u16
+            let written = handle_fast_req_blood(
+                arg.slot, arg.disk_fd, arg.readonly, serial_bytes,
+                arg.guest_mem, desc_gpa, qsize, disk_size, head,
+                mut desc_buf, mut hdr_buf, mut gpas, mut lens
+            )
+            let used_slot = (nu % qsize).to_u64()
+            let elem = used_gpa + 4u64 + used_slot * 8u64
+            KvmShim.atomic_store_u32_rel_at(arg.guest_mem.base, elem, head.to_u32())
+            KvmShim.atomic_store_u32_rel_at(arg.guest_mem.base, elem + 4u64, written)
+            nu = nu + 1u16
+            handled += 1u64
+            did = true
+        }
+        if did {
+            KvmShim.blk_slot_set_indices(arg.slot, na, nu)
+            KvmShim.atomic_store_u16_rel_at(arg.guest_mem.base, used_gpa + 2u64, nu)
+            KvmShim.blk_signal_irq(arg.slot)
+        }
+    }
+    handled
+}

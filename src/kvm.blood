@@ -177,6 +177,14 @@ pub shareable extern service KvmShim {
     fn blk_fast_irq_ack(slot: u32, ack: u32) = "bhv_blk_fast_irq_ack"
     fn blk_fast_get_next_avail(slot: u32) -> u16 = "bhv_blk_fast_get_next_avail"
     fn blk_fast_get_next_used(slot: u32) -> u16 = "bhv_blk_fast_get_next_used"
+    fn blk_slot_is_active(slot: u32) -> u32 = "bhv_blk_slot_is_active"
+    fn blk_slot_get_u64(slot: u32, field: u32) -> u64 = "bhv_blk_slot_get_u64"
+    fn blk_wait_kick(slot: u32, timeout_ms: i32) -> i32 = "bhv_blk_wait_kick"
+    fn blk_signal_irq(slot: u32) = "bhv_blk_signal_irq"
+    fn blk_read_guest(ram: std.ffi.MutPtr<u8>, mem_size: u64, gpa: u64, @ptr mut dst: [u8], len: u64) -> i32 = "bhv_blk_read_guest"
+    fn blk_do_io(slot: u32, ram: std.ffi.MutPtr<u8>, mem_size: u64, @ptr gpas: [u64], @ptr lens: [u32], count: u32, file_off: u64, is_write: u32) -> i32 = "bhv_blk_do_io"
+    fn blk_slot_set_indices(slot: u32, next_avail: u16, next_used: u16) = "bhv_blk_slot_set_indices"
+    fn seccomp_install_blk_thread() -> i32 = "bhv_seccomp_install_blk_thread"
     fn test_gpa_checked(gpa: u64, len: u64, mem_size: u64) -> i32 = "bhv_test_gpa_checked"
 }
 

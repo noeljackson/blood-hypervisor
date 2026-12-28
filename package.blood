@@ -89,6 +89,14 @@ Package {
             "bhv_blk_fast_irq_ack",
             "bhv_blk_fast_get_next_avail",
             "bhv_blk_fast_get_next_used",
+            "bhv_blk_slot_is_active",
+            "bhv_blk_slot_get_u64",
+            "bhv_blk_wait_kick",
+            "bhv_blk_signal_irq",
+            "bhv_blk_read_guest",
+            "bhv_blk_do_io",
+            "bhv_blk_slot_set_indices",
+            "bhv_seccomp_install_blk_thread",
             "bhv_test_gpa_checked",
         ]
         linux: Link {

@@ -687,6 +687,20 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         KvmShim.set_paused(1u32)
     }
 
+    let blk_args: Vec<BlkWorkerArg> = Vec.new()
+    let bi0 = 0u64
+    while bi0 < mmio_bus.disks.len() {
+        let d = mmio_bus.disks[bi0]
+        blk_args.push(BlkWorkerArg {
+            slot: d.slot,
+            disk_fd: d.fd,
+            readonly: d.readonly,
+            serial: d.serial.clone(),
+            guest_mem,
+        })
+        bi0 += 1u64
+    }
+
     let serial_shared = std.sync.Shared.new_mutex(Serial16550.new(cfg.serial_enabled))
     defer std.sync.Shared.release_mutex(move serial_shared)
     let mmio_shared = std.sync.Shared.new_mutex(move mmio_bus)
@@ -726,6 +740,15 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             .Err(std.sys.Thread.SpawnError { arg, .. }) => {
                 std.sync.Shared.release_mutex(move arg.mmio)
             }
+        }
+    }
+
+    // Spawn one Blood virtio-blk worker thread per configured disk (joined on shutdown)
+    loop {
+        let .Ok(barg) = try blk_args.pop() else { break }
+        match std.sys.Thread.spawn(move barg, { move a => blk_worker_loop(a) }) {
+            .Ok(th) => threads.push_linear(move th),
+            .Err(_) => {}
         }
     }
 
