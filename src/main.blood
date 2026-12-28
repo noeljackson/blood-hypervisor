@@ -341,6 +341,9 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
     }
     defer KvmShim.munmap(kvm_run, arg.mmap_size)
 
+    // Lock this vCPU thread's SYS_ioctl strictly to KVM runtime commands (KVM_RUN/IRQ_LINE/etc.)
+    let _ = KvmShim.seccomp_install_vcpu_thread()
+
     let exits = 0u64
     loop {
         if KvmShim.is_shutdown() != 0u32 { break }

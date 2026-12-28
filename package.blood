@@ -102,6 +102,7 @@ Package {
             "bhv_blk_batch_flush",
             "bhv_blk_slot_set_indices",
             "bhv_seccomp_install_blk_thread",
+            "bhv_seccomp_install_vcpu_thread",
             "bhv_test_gpa_checked",
         ]
         linux: Link {

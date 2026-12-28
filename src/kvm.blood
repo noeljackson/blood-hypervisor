@@ -190,6 +190,7 @@ pub shareable extern service KvmShim {
     fn blk_batch_flush(slot: u32) -> i32 = "bhv_blk_batch_flush"
     fn blk_slot_set_indices(slot: u32, next_avail: u16, next_used: u16) = "bhv_blk_slot_set_indices"
     fn seccomp_install_blk_thread() -> i32 = "bhv_seccomp_install_blk_thread"
+    fn seccomp_install_vcpu_thread() -> i32 = "bhv_seccomp_install_vcpu_thread"
     fn test_gpa_checked(gpa: u64, len: u64, mem_size: u64) -> i32 = "bhv_test_gpa_checked"
 }
 

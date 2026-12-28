@@ -27,6 +27,7 @@ extern void bhv_kvm_prime_cached_cpuid(const struct kvm_cpuid_entry2 *src, uint3
 #define BHV_MAX_SNAP_SLOTS 16
 #define BHV_MAX_SNAP_QUEUES 3
 #define BHV_MAX_SNAP_CPUID 128
+#define BHV_MAX_SNAP_MSRS 32
 
 typedef struct {
     uint16_t size;
@@ -55,8 +56,16 @@ typedef struct {
     struct kvm_regs regs;
     struct kvm_sregs sregs;
     struct kvm_fpu fpu;
+    struct kvm_xsave xsave;
+    struct kvm_xcrs xcrs;
+    struct kvm_mp_state mp_state;
     struct kvm_lapic_state lapic;
     struct kvm_vcpu_events events;
+    uint32_t has_xsave;
+    uint32_t has_xcrs;
+    uint32_t has_mp_state;
+    uint32_t nmsrs;
+    struct kvm_msr_entry msrs[BHV_MAX_SNAP_MSRS];
     uint32_t valid;
 } bhv_vcpu_blob_t;
 
@@ -75,7 +84,29 @@ typedef struct {
     bhv_virtio_slot_blob_t virtio_slots[BHV_MAX_SNAP_SLOTS];
 } bhv_vm_state_blob_t;
 
-#define BHV_STATE_MAGIC 0x42485633U // "BHV3"
+#define BHV_STATE_MAGIC 0x42485634U // "BHV4"
+
+static const uint32_t g_saved_msr_indices[] = {
+    0x00000010U, // IA32_TSC
+    0x00000174U, // IA32_SYSENTER_CS
+    0x00000175U, // IA32_SYSENTER_ESP
+    0x00000176U, // IA32_SYSENTER_EIP
+    0x00000277U, // IA32_PAT
+    0xc0000080U, // IA32_EFER
+    0xc0000081U, // IA32_STAR
+    0xc0000082U, // IA32_LSTAR
+    0xc0000083U, // IA32_CSTAR
+    0xc0000084U, // IA32_FMASK
+    0xc0000100U, // IA32_FS_BASE
+    0xc0000101U, // IA32_GS_BASE
+    0xc0000102U, // IA32_KERNEL_GS_BASE
+    0xc0000103U, // IA32_TSC_AUX
+    0x4b564d00U, // MSR_KVM_WALL_CLOCK_NEW
+    0x4b564d01U, // MSR_KVM_SYSTEM_TIME_NEW
+    0x4b564d02U, // MSR_KVM_ASYNC_PF_EN
+    0x4b564d03U, // MSR_KVM_STEAL_TIME
+    0x4b564d04U, // MSR_KVM_PV_EOI_EN
+};
 
 static int32_t g_vcpu_fds[BHV_MAX_SNAP_VCPUS];
 static bhv_virtio_slot_blob_t g_pending_slots[BHV_MAX_SNAP_SLOTS];
@@ -167,12 +198,29 @@ int32_t bhv_snapshot_save_state(int32_t vm_fd, uint32_t num_vcpus, const char *p
     for (uint32_t i = 0; i < num_vcpus; i++) {
         int fd = g_vcpu_fds[i];
         if (fd < 0) goto fail;
-        if (ioctl(fd, KVM_GET_REGS, &blob->vcpus[i].regs) < 0) goto fail;
-        if (ioctl(fd, KVM_GET_SREGS, &blob->vcpus[i].sregs) < 0) goto fail;
-        if (ioctl(fd, KVM_GET_FPU, &blob->vcpus[i].fpu) < 0) goto fail;
-        if (ioctl(fd, KVM_GET_LAPIC, &blob->vcpus[i].lapic) < 0) goto fail;
-        if (ioctl(fd, KVM_GET_VCPU_EVENTS, &blob->vcpus[i].events) < 0) goto fail;
-        blob->vcpus[i].valid = 1;
+        bhv_vcpu_blob_t *vb = &blob->vcpus[i];
+        if (ioctl(fd, KVM_GET_REGS, &vb->regs) < 0) goto fail;
+        if (ioctl(fd, KVM_GET_SREGS, &vb->sregs) < 0) goto fail;
+        if (ioctl(fd, KVM_GET_FPU, &vb->fpu) < 0) goto fail;
+        if (ioctl(fd, KVM_GET_XSAVE, &vb->xsave) == 0) vb->has_xsave = 1;
+        if (ioctl(fd, KVM_GET_XCRS, &vb->xcrs) == 0) vb->has_xcrs = 1;
+        if (ioctl(fd, KVM_GET_MP_STATE, &vb->mp_state) == 0) vb->has_mp_state = 1;
+        if (ioctl(fd, KVM_GET_LAPIC, &vb->lapic) < 0) goto fail;
+        if (ioctl(fd, KVM_GET_VCPU_EVENTS, &vb->events) < 0) goto fail;
+        // Save each supported x86_64/KVM MSR individually so unsupported host MSRs don't fail the batch
+        uint32_t nsaved = 0;
+        size_t ncand = sizeof(g_saved_msr_indices) / sizeof(g_saved_msr_indices[0]);
+        for (size_t m = 0; m < ncand && nsaved < BHV_MAX_SNAP_MSRS; m++) {
+            struct { struct kvm_msrs hdr; struct kvm_msr_entry e; } req;
+            memset(&req, 0, sizeof(req));
+            req.hdr.nmsrs = 1;
+            req.e.index = g_saved_msr_indices[m];
+            if (ioctl(fd, KVM_GET_MSRS, &req) == 1) {
+                vb->msrs[nsaved++] = req.e;
+            }
+        }
+        vb->nmsrs = nsaved;
+        vb->valid = 1;
     }
     memcpy(blob->virtio_slots, g_pending_slots, sizeof(g_pending_slots));
 
@@ -289,9 +337,26 @@ int32_t bhv_snapshot_apply_vcpu_state(int32_t vcpu_fd, uint32_t vcpu_id) {
     if (!vb->valid) return -1;
     if (ioctl(vcpu_fd, KVM_SET_SREGS, &vb->sregs) < 0) return -1;
     if (ioctl(vcpu_fd, KVM_SET_REGS, &vb->regs) < 0) return -1;
-    if (ioctl(vcpu_fd, KVM_SET_FPU, &vb->fpu) < 0) return -1;
+    if (vb->has_xsave) {
+        if (ioctl(vcpu_fd, KVM_SET_XSAVE, &vb->xsave) < 0) return -1;
+    } else {
+        if (ioctl(vcpu_fd, KVM_SET_FPU, &vb->fpu) < 0) return -1;
+    }
+    if (vb->has_xcrs) {
+        (void)ioctl(vcpu_fd, KVM_SET_XCRS, &vb->xcrs);
+    }
+    if (vb->nmsrs > 0 && vb->nmsrs <= BHV_MAX_SNAP_MSRS) {
+        struct { struct kvm_msrs hdr; struct kvm_msr_entry entries[BHV_MAX_SNAP_MSRS]; } req;
+        memset(&req, 0, sizeof(req));
+        req.hdr.nmsrs = vb->nmsrs;
+        memcpy(req.entries, vb->msrs, (size_t)vb->nmsrs * sizeof(struct kvm_msr_entry));
+        (void)ioctl(vcpu_fd, KVM_SET_MSRS, &req);
+    }
     if (ioctl(vcpu_fd, KVM_SET_LAPIC, &vb->lapic) < 0) return -1;
     if (ioctl(vcpu_fd, KVM_SET_VCPU_EVENTS, &vb->events) < 0) return -1;
+    if (vb->has_mp_state) {
+        (void)ioctl(vcpu_fd, KVM_SET_MP_STATE, &vb->mp_state);
+    }
     return 0;
 }
 
@@ -578,6 +643,7 @@ void *bhv_snapshot_mmap_memory_cow(const char *path, uint64_t ram_size) {
     close(fd);
     if (p == MAP_FAILED) return NULL;
     madvise(p, (size_t)ram_size, MADV_HUGEPAGE);
+    madvise(p, (size_t)ram_size, MADV_DONTDUMP);
     return p;
 }
 
@@ -703,8 +769,50 @@ int32_t bhv_seccomp_install_blk_thread(void) {
     return (int32_t)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
 }
 
+int32_t bhv_seccomp_install_vcpu_thread(void) {
+    if (!atomic_load_explicit(&g_seccomp_enabled, memory_order_acquire)) return 0;
+    // Per-thread vCPU Seccomp-BPF: filters SYS_ioctl strictly to exact KVM runtime ioctls
+    // (blocks TIOCSTI, FICLONE, KVM_CREATE_VM, and all non-KVM ioctls!).
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
+        // If syscall != SYS_ioctl, delegate to parent process-wide allowlist
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // Load ioctl request command (low 32 bits of args[1])
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_RUN, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_IRQ_LINE, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_GET_REGS, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_SET_REGS, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_GET_SREGS, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_SET_SREGS, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_IOEVENTFD, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)KVM_IRQFD, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    return (int32_t)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+}
+
 int32_t bhv_seccomp_install(void) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
+    // Enable Spectre v4 (SSBD) & indirect branch speculation mitigations (best-effort)
+    (void)prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_STORE_BYPASS, PR_SPEC_DISABLE, 0, 0);
+    (void)prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_DISABLE, 0, 0);
     struct sock_filter filter[] = {
         // Verify x86_64 architecture
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
@@ -837,6 +945,7 @@ int32_t bhv_prewarm_restore_now(
     void *p = mmap(ram, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return -1;
+    madvise(p, (size_t)ram_size, MADV_DONTDUMP);
 
     int32_t n = bhv_snapshot_load_state_file(state_path);
     if (n <= 0 || (uint32_t)n > num_vcpus) return -1;

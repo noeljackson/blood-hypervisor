@@ -47,8 +47,9 @@ void *bhv_mmap_anon(uint64_t len) {
     void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return NULL;
-    // Enable 2 MiB Transparent Huge Pages to slash nested NPT/EPT page faults
+    // Enable 2 MiB Transparent Huge Pages and exclude guest RAM from host core dumps
     madvise(p, (size_t)len, MADV_HUGEPAGE);
+    madvise(p, (size_t)len, MADV_DONTDUMP);
     return p;
 }
 
@@ -57,6 +58,7 @@ void *bhv_mmap_fd(int32_t fd, uint64_t len) {
                    MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return NULL;
     madvise(p, (size_t)len, MADV_HUGEPAGE);
+    madvise(p, (size_t)len, MADV_DONTDUMP);
     return p;
 }
 
