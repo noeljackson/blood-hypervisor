@@ -1,0 +1,187 @@
+namespace blood_hypervisor
+
+// Virtio-MMIO v2 (modern) register offsets
+pub const VIRTIO_MMIO_MAGIC_VALUE: u64         = 0x000u64
+pub const VIRTIO_MMIO_VERSION: u64             = 0x004u64
+pub const VIRTIO_MMIO_DEVICE_ID: u64           = 0x008u64
+pub const VIRTIO_MMIO_VENDOR_ID: u64           = 0x00cu64
+pub const VIRTIO_MMIO_DEVICE_FEATURES: u64     = 0x010u64
+pub const VIRTIO_MMIO_DEVICE_FEATURES_SEL: u64 = 0x014u64
+pub const VIRTIO_MMIO_DRIVER_FEATURES: u64     = 0x020u64
+pub const VIRTIO_MMIO_DRIVER_FEATURES_SEL: u64 = 0x024u64
+pub const VIRTIO_MMIO_QUEUE_SEL: u64           = 0x030u64
+pub const VIRTIO_MMIO_QUEUE_NUM_MAX: u64       = 0x034u64
+pub const VIRTIO_MMIO_QUEUE_NUM: u64           = 0x038u64
+pub const VIRTIO_MMIO_QUEUE_READY: u64         = 0x044u64
+pub const VIRTIO_MMIO_QUEUE_NOTIFY: u64        = 0x050u64
+pub const VIRTIO_MMIO_INTERRUPT_STATUS: u64    = 0x060u64
+pub const VIRTIO_MMIO_INTERRUPT_ACK: u64       = 0x064u64
+pub const VIRTIO_MMIO_STATUS: u64              = 0x070u64
+pub const VIRTIO_MMIO_QUEUE_DESC_LOW: u64      = 0x080u64
+pub const VIRTIO_MMIO_QUEUE_DESC_HIGH: u64     = 0x084u64
+pub const VIRTIO_MMIO_QUEUE_DRIVER_LOW: u64    = 0x090u64
+pub const VIRTIO_MMIO_QUEUE_DRIVER_HIGH: u64   = 0x094u64
+pub const VIRTIO_MMIO_QUEUE_DEVICE_LOW: u64    = 0x0a0u64
+pub const VIRTIO_MMIO_QUEUE_DEVICE_HIGH: u64   = 0x0a4u64
+pub const VIRTIO_MMIO_CONFIG_GENERATION: u64   = 0x0fcu64
+pub const VIRTIO_MMIO_CONFIG_BASE: u64         = 0x100u64
+
+pub const VIRTIO_MMIO_MAGIC: u32    = 0x74726976u32 // "virt"
+pub const VIRTIO_MMIO_VENDOR: u32   = 0x554d4551u32 // "QEMU"
+pub const VIRTIO_F_VERSION_1: u64   = 1u64 << 32u64
+
+pub const VIRTIO_ID_BLK: u32   = 2u32
+pub const VIRTIO_ID_RNG: u32   = 4u32
+pub const VIRTIO_ID_VSOCK: u32 = 19u32
+pub const VIRTIO_ID_FS: u32    = 26u32
+
+// Base MMIO window for Virtio-MMIO devices: 0xd000_0000 + slot * 0x1000, IRQ = 5 + slot
+pub const VIRTIO_MMIO_BASE_GPA: u64 = 0xd0000000u64
+pub const VIRTIO_MMIO_STRIDE: u64   = 0x1000u64
+pub const VIRTIO_MMIO_BASE_IRQ: u32 = 5u32
+
+@derive(Copy)
+pub struct VirtioMmioState {
+    pub device_id: u32,
+    pub irq: u32,
+    pub device_features: u64,
+    pub device_features_sel: u32,
+    pub driver_features: u64,
+    pub driver_features_sel: u32,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub status: u32,
+    pub config_gen: u32,
+}
+
+pub fn VirtioMmioState.new(device_id: u32, irq: u32, features: u64) -> VirtioMmioState {
+    VirtioMmioState {
+        device_id,
+        irq,
+        device_features: features | VIRTIO_F_VERSION_1,
+        device_features_sel: 0u32,
+        driver_features: 0u64,
+        driver_features_sel: 0u32,
+        queue_sel: 0u32,
+        interrupt_status: 0u32,
+        status: 0u32,
+        config_gen: 0u32,
+    }
+}
+
+pub fn VirtioMmioState.raise_irq(mut st: VirtioMmioState, vm_fd: i32) needs { KvmShim } {
+    st.interrupt_status = st.interrupt_status | 1u32
+    let _ = try KvmShim.irq_line(vm_fd, st.irq, 1u32)
+    let _ = try KvmShim.irq_line(vm_fd, st.irq, 0u32)
+}
+
+pub fn VirtioMmioState.read_reg(st: VirtioMmioState, off: u64, queues: [VirtQueue]) -> u32 {
+    if off == VIRTIO_MMIO_MAGIC_VALUE {
+        VIRTIO_MMIO_MAGIC
+    } else if off == VIRTIO_MMIO_VERSION {
+        2u32
+    } else if off == VIRTIO_MMIO_DEVICE_ID {
+        st.device_id
+    } else if off == VIRTIO_MMIO_VENDOR_ID {
+        VIRTIO_MMIO_VENDOR
+    } else if off == VIRTIO_MMIO_DEVICE_FEATURES {
+        if st.device_features_sel == 0u32 {
+            (st.device_features & 0xffffffffu64).to_u32()
+        } else if st.device_features_sel == 1u32 {
+            ((st.device_features >> 32u64) & 0xffffffffu64).to_u32()
+        } else {
+            0u32
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_NUM_MAX {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() { queues[idx].max_size.to_u32() } else { 0u32 }
+    } else if off == VIRTIO_MMIO_QUEUE_READY {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() && queues[idx].ready { 1u32 } else { 0u32 }
+    } else if off == VIRTIO_MMIO_INTERRUPT_STATUS {
+        st.interrupt_status
+    } else if off == VIRTIO_MMIO_STATUS {
+        st.status
+    } else if off == VIRTIO_MMIO_CONFIG_GENERATION {
+        st.config_gen
+    } else {
+        0u32
+    }
+}
+
+// Returns .Some(queue_idx) when QueueNotify is written
+pub fn VirtioMmioState.write_reg(
+    mut st: VirtioMmioState,
+    off: u64,
+    val: u32,
+    mut queues: [VirtQueue],
+) -> Option<u32> {
+    if off == VIRTIO_MMIO_DEVICE_FEATURES_SEL {
+        st.device_features_sel = val
+    } else if off == VIRTIO_MMIO_DRIVER_FEATURES_SEL {
+        st.driver_features_sel = val
+    } else if off == VIRTIO_MMIO_DRIVER_FEATURES {
+        if st.driver_features_sel == 0u32 {
+            st.driver_features = (st.driver_features & 0xffffffff00000000u64) | val.to_u64()
+        } else if st.driver_features_sel == 1u32 {
+            st.driver_features = (st.driver_features & 0xffffffffu64) | (val.to_u64() << 32u64)
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_SEL {
+        st.queue_sel = val
+    } else if off == VIRTIO_MMIO_QUEUE_NUM {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].size = val.to_u16()
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_READY {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].ready = val != 0u32
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_NOTIFY {
+        return .Some(val)
+    } else if off == VIRTIO_MMIO_INTERRUPT_ACK {
+        st.interrupt_status = st.interrupt_status & (val ^ 0xffffffffu32)
+    } else if off == VIRTIO_MMIO_STATUS {
+        st.status = val
+        if val == 0u32 {
+            st.interrupt_status = 0u32
+            let i = 0u64
+            while i < queues.len() {
+                queues[i].reset()
+                i += 1u64
+            }
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DESC_LOW {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].desc_gpa = (queues[idx].desc_gpa & 0xffffffff00000000u64) | val.to_u64()
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DESC_HIGH {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].desc_gpa = (queues[idx].desc_gpa & 0xffffffffu64) | (val.to_u64() << 32u64)
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DRIVER_LOW {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].avail_gpa = (queues[idx].avail_gpa & 0xffffffff00000000u64) | val.to_u64()
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DRIVER_HIGH {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].avail_gpa = (queues[idx].avail_gpa & 0xffffffffu64) | (val.to_u64() << 32u64)
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DEVICE_LOW {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].used_gpa = (queues[idx].used_gpa & 0xffffffff00000000u64) | val.to_u64()
+        }
+    } else if off == VIRTIO_MMIO_QUEUE_DEVICE_HIGH {
+        let idx = st.queue_sel.to_u64()
+        if idx < queues.len() {
+            queues[idx].used_gpa = (queues[idx].used_gpa & 0xffffffffu64) | (val.to_u64() << 32u64)
+        }
+    }
+    .None
+}

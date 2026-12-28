@@ -57,30 +57,22 @@ pub fn GuestMem.zero_range(m: GuestMem, gpa: u64, len: u64) -> () needs { std.Un
     }
 }
 
-pub fn ptr_read_u8(base: std.ffi.MutPtr<u8>, off: u64) -> u8 needs { std.Unsafe } {
-    base.byte_add(off).read()
+pub fn ptr_read_u8(base: std.ffi.MutPtr<u8>, off: u64) -> u8 needs { KvmShim } {
+    KvmShim.ptr_read_u8(base, off)
 }
 
-pub fn ptr_write_u8(base: std.ffi.MutPtr<u8>, off: u64, val: u8) needs { std.Unsafe } {
-    base.byte_add(off).write(val)
+pub fn ptr_write_u8(base: std.ffi.MutPtr<u8>, off: u64, val: u8) needs { KvmShim } {
+    KvmShim.ptr_write_u8(base, off, val)
 }
 
-pub fn ptr_read_u16_le(base: std.ffi.MutPtr<u8>, off: u64) -> u16 needs { std.Unsafe } {
-    let b0 = ptr_read_u8(base, off).to_u16()
-    let b1 = ptr_read_u8(base, off + 1u64).to_u16()
-    b0 | (b1 << 8u16)
+pub fn ptr_read_u16_le(base: std.ffi.MutPtr<u8>, off: u64) -> u16 needs { KvmShim } {
+    KvmShim.ptr_read_u16_le(base, off)
 }
 
-pub fn ptr_read_u32_le(base: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
-    let b0 = ptr_read_u8(base, off).to_u32()
-    let b1 = ptr_read_u8(base, off + 1u64).to_u32()
-    let b2 = ptr_read_u8(base, off + 2u64).to_u32()
-    let b3 = ptr_read_u8(base, off + 3u64).to_u32()
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+pub fn ptr_read_u32_le(base: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { KvmShim } {
+    KvmShim.ptr_read_u32_le(base, off)
 }
 
-pub fn ptr_read_u64_le(base: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
-    let lo = ptr_read_u32_le(base, off).to_u64()
-    let hi = ptr_read_u32_le(base, off + 4u64).to_u64()
-    lo | (hi << 32u64)
+pub fn ptr_read_u64_le(base: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { KvmShim } {
+    KvmShim.ptr_read_u64_le(base, off)
 }

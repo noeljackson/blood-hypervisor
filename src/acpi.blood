@@ -1,0 +1,125 @@
+namespace blood_hypervisor
+
+// ACPI 2.0 tables placed inside the reserved BIOS/EBDA region (0xe0000..0xe1000)
+pub const ACPI_RSDP_GPA: u64 = 0xe0000u64
+const ACPI_XSDT_GPA: u64     = 0xe0040u64
+const ACPI_FADT_GPA: u64     = 0xe0100u64
+const ACPI_DSDT_GPA: u64     = 0xe0240u64
+const ACPI_MADT_GPA: u64     = 0xe0280u64
+
+const LAPIC_ADDR: u32  = 0xfee00000u32
+const IOAPIC_ADDR: u32 = 0xfec00000u32
+
+priv fn acpi_checksum(mem: GuestMem, gpa: u64, len: u64) -> u8 needs { KvmShim } {
+    let sum = 0u32
+    let i = 0u64
+    while i < len {
+        sum = (sum + ptr_read_u8(mem.base, gpa + i).to_u32()) & 0xffu32
+        i += 1u64
+    }
+    ((256u32 - sum) & 0xffu32).to_u8()
+}
+
+priv fn write_ascii(mem: GuestMem, gpa: u64, s: str) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+    let b = std.bytes.of_str(s)
+    mem.write_slice(gpa, b.view_of())?
+}
+
+priv fn write_sdt_header(
+    mem: GuestMem,
+    gpa: u64,
+    sig: str,
+    len: u32,
+    rev: u8,
+) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+    mem.zero_range(gpa, len.to_u64())?
+    write_ascii(mem, gpa + 0u64, sig)?
+    mem.write_u32_le(gpa + 4u64, len)?
+    mem.write_u8(gpa + 8u64, rev)?
+    // checksum at +9 filled after body
+    write_ascii(mem, gpa + 10u64, "BLOODV")?
+    write_ascii(mem, gpa + 16u64, "BLOODVMM")?
+    mem.write_u32_le(gpa + 24u64, 1u32)? // OEM rev
+    write_ascii(mem, gpa + 28u64, "BLDV")?
+    mem.write_u32_le(gpa + 32u64, 1u32)? // Creator rev
+}
+
+pub fn write_acpi_tables(mem: GuestMem, num_vcpus: u32) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+    // 1. Minimal empty DSDT (36 bytes) at ACPI_DSDT_GPA
+    write_sdt_header(mem, ACPI_DSDT_GPA, "DSDT", 36u32, 2u8)?
+    mem.write_u8(ACPI_DSDT_GPA + 9u64, acpi_checksum(mem, ACPI_DSDT_GPA, 36u64))?
+
+    // 2. FADT (276 bytes, rev 6) at ACPI_FADT_GPA
+    let fadt_len = 276u32
+    write_sdt_header(mem, ACPI_FADT_GPA, "FACP", fadt_len, 6u8)?
+    mem.write_u32_le(ACPI_FADT_GPA + 40u64, ACPI_DSDT_GPA.to_u32())? // DSDT 32-bit
+    mem.write_u8(ACPI_FADT_GPA + 45u64, 1u8)? // Preferred PM profile: Desktop
+    mem.write_u16_le(ACPI_FADT_GPA + 46u64, 9u16)? // SCI_INT
+    // Flags (+112): WBINVD (bit 0) | PWR_BUTTON (bit 4) | SLP_BUTTON (bit 5) | RESET_REG_SUP (bit 10)
+    mem.write_u32_le(ACPI_FADT_GPA + 112u64, (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 5u32) | (1u32 << 10u32))?
+    // RESET_REG GAS at +116 (12 bytes): System I/O (1), bit_width=8, bit_off=0, access=1, addr=0x64
+    mem.write_u8(ACPI_FADT_GPA + 116u64, 1u8)?
+    mem.write_u8(ACPI_FADT_GPA + 117u64, 8u8)?
+    mem.write_u8(ACPI_FADT_GPA + 118u64, 0u8)?
+    mem.write_u8(ACPI_FADT_GPA + 119u64, 1u8)?
+    mem.write_u64_le(ACPI_FADT_GPA + 120u64, 0x64u64)?
+    mem.write_u8(ACPI_FADT_GPA + 128u64, 0xfeu8)? // RESET_VALUE = 0xfe (i8042 reset)
+    mem.write_u64_le(ACPI_FADT_GPA + 140u64, ACPI_DSDT_GPA)? // X_DSDT
+    mem.write_u8(ACPI_FADT_GPA + 9u64, acpi_checksum(mem, ACPI_FADT_GPA, fadt_len.to_u64()))?
+
+    // 3. MADT ("APIC") at ACPI_MADT_GPA:
+    //    Header (36) + LAPIC addr (4) + Flags (4)
+    //    + num_vcpus * Local APIC (8 each)
+    //    + 1 * I/O APIC (12)
+    //    + 1 * Interrupt Source Override IRQ0 -> GSI2 (10)
+    let madt_len = 44u32 + num_vcpus * 8u32 + 12u32 + 10u32
+    write_sdt_header(mem, ACPI_MADT_GPA, "APIC", madt_len, 4u8)?
+    mem.write_u32_le(ACPI_MADT_GPA + 36u64, LAPIC_ADDR)?
+    mem.write_u32_le(ACPI_MADT_GPA + 40u64, 1u32)? // PCAT_COMPAT
+
+    let pos = ACPI_MADT_GPA + 44u64
+    let cpu = 0u32
+    while cpu < num_vcpus {
+        mem.write_u8(pos + 0u64, 0u8)?         // Type 0: Processor Local APIC
+        mem.write_u8(pos + 1u64, 8u8)?         // Length
+        mem.write_u8(pos + 2u64, cpu.to_u8())? // ACPI Processor UID
+        mem.write_u8(pos + 3u64, cpu.to_u8())? // APIC ID
+        mem.write_u32_le(pos + 4u64, 1u32)?    // Flags: Enabled
+        pos += 8u64
+        cpu += 1u32
+    }
+    // I/O APIC entry
+    mem.write_u8(pos + 0u64, 1u8)?             // Type 1: I/O APIC
+    mem.write_u8(pos + 1u64, 12u8)?            // Length
+    mem.write_u8(pos + 2u64, 0u8)?             // I/O APIC ID
+    mem.write_u8(pos + 3u64, 0u8)?             // Reserved
+    mem.write_u32_le(pos + 4u64, IOAPIC_ADDR)? // I/O APIC Address
+    mem.write_u32_le(pos + 8u64, 0u32)?        // GSI Base = 0
+    pos += 12u64
+
+    // Interrupt Source Override: IRQ 0 -> GSI 2
+    mem.write_u8(pos + 0u64, 2u8)?             // Type 2: ISO
+    mem.write_u8(pos + 1u64, 10u8)?            // Length
+    mem.write_u8(pos + 2u64, 0u8)?             // Bus = ISA
+    mem.write_u8(pos + 3u64, 0u8)?             // Source IRQ = 0
+    mem.write_u32_le(pos + 4u64, 2u32)?        // GSI = 2
+    mem.write_u16_le(pos + 8u64, 0u16)?        // Flags = conforms to bus
+    mem.write_u8(ACPI_MADT_GPA + 9u64, acpi_checksum(mem, ACPI_MADT_GPA, madt_len.to_u64()))?
+
+    // 4. XSDT (36 + 2 * 8 = 52 bytes) at ACPI_XSDT_GPA
+    let xsdt_len = 52u32
+    write_sdt_header(mem, ACPI_XSDT_GPA, "XSDT", xsdt_len, 1u8)?
+    mem.write_u64_le(ACPI_XSDT_GPA + 36u64, ACPI_FADT_GPA)?
+    mem.write_u64_le(ACPI_XSDT_GPA + 44u64, ACPI_MADT_GPA)?
+    mem.write_u8(ACPI_XSDT_GPA + 9u64, acpi_checksum(mem, ACPI_XSDT_GPA, xsdt_len.to_u64()))?
+
+    // 5. RSDP v2 (36 bytes) at ACPI_RSDP_GPA
+    mem.zero_range(ACPI_RSDP_GPA, 36u64)?
+    write_ascii(mem, ACPI_RSDP_GPA + 0u64, "RSD PTR ")?
+    write_ascii(mem, ACPI_RSDP_GPA + 9u64, "BLOODV")?
+    mem.write_u8(ACPI_RSDP_GPA + 15u64, 2u8)? // Revision 2
+    mem.write_u32_le(ACPI_RSDP_GPA + 20u64, 36u32)? // Length
+    mem.write_u64_le(ACPI_RSDP_GPA + 24u64, ACPI_XSDT_GPA)?
+    mem.write_u8(ACPI_RSDP_GPA + 8u64, acpi_checksum(mem, ACPI_RSDP_GPA, 20u64))?
+    mem.write_u8(ACPI_RSDP_GPA + 32u64, acpi_checksum(mem, ACPI_RSDP_GPA, 36u64))?
+}

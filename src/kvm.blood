@@ -91,7 +91,7 @@ pub struct KvmRegs {
     pub rip: u64, pub rflags: u64,
 }
 
-pub extern service KvmShim {
+pub shareable extern service KvmShim {
     fn open_rw(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bhv_open_rw"
     fn close(fd: i32) -> i32 = "bhv_close"
     fn ioctl_val(fd: i32, req: u64, arg: u64) -> i32 fails { std.os.Errno } = "bhv_ioctl_val"
@@ -107,6 +107,29 @@ pub extern service KvmShim {
     fn write_stdout_byte(b: u8) -> i32 = "bhv_write_stdout_byte"
     fn memcpy_to_guest(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], len: u64) = "bhv_memcpy_to_guest"
     fn memset_guest(dst: std.ffi.MutPtr<u8>, val: u8, len: u64) = "bhv_memset_guest"
+    fn atomic_load_u16_acq(addr: std.ffi.MutPtr<u8>) -> u16 = "bhv_atomic_load_u16_acq"
+    fn atomic_store_u16_rel(addr: std.ffi.MutPtr<u8>, val: u16) = "bhv_atomic_store_u16_rel"
+    fn atomic_load_u32_acq(addr: std.ffi.MutPtr<u8>) -> u32 = "bhv_atomic_load_u32_acq"
+    fn atomic_store_u32_rel(addr: std.ffi.MutPtr<u8>, val: u32) = "bhv_atomic_store_u32_rel"
+    fn atomic_load_u64_acq(addr: std.ffi.MutPtr<u8>) -> u64 = "bhv_atomic_load_u64_acq"
+    fn atomic_store_u64_rel(addr: std.ffi.MutPtr<u8>, val: u64) = "bhv_atomic_store_u64_rel"
+    fn memcpy_from_guest(@ptr mut dst: [u8], src: std.ffi.MutPtr<u8>, len: u64) = "bhv_memcpy_from_guest"
+    fn vcpu_signals_init(num_vcpus: u32) = "bhv_vcpu_signals_init"
+    fn vcpu_register_self(vcpu_id: u32) = "bhv_vcpu_register_self"
+    fn vcpu_kick_all() = "bhv_vcpu_kick_all"
+    fn request_shutdown() = "bhv_request_shutdown"
+    fn is_shutdown() -> u32 = "bhv_is_shutdown"
+    fn set_paused(paused: u32) = "bhv_set_paused"
+    fn is_paused() -> u32 = "bhv_is_paused"
+    fn vcpu_enter_pause_barrier() = "bhv_vcpu_enter_pause_barrier"
+    fn wait_all_vcpus_paused(timeout_ms: u32) -> u32 = "bhv_wait_all_vcpus_paused"
+    fn ptr_read_u8(base: std.ffi.MutPtr<u8>, off: u64) -> u8 = "bhv_ptr_read_u8"
+    fn ptr_write_u8(base: std.ffi.MutPtr<u8>, off: u64, val: u8) = "bhv_ptr_write_u8"
+    fn ptr_read_u16_le(base: std.ffi.MutPtr<u8>, off: u64) -> u16 = "bhv_ptr_read_u16_le"
+    fn ptr_read_u32_le(base: std.ffi.MutPtr<u8>, off: u64) -> u32 = "bhv_ptr_read_u32_le"
+    fn ptr_read_u64_le(base: std.ffi.MutPtr<u8>, off: u64) -> u64 = "bhv_ptr_read_u64_le"
+    fn ptr_write_u32_le(base: std.ffi.MutPtr<u8>, off: u64, val: u32) = "bhv_ptr_write_u32_le"
+    fn ptr_write_u64_le(base: std.ffi.MutPtr<u8>, off: u64, val: u64) = "bhv_ptr_write_u64_le"
 }
 
 pub fn assert_kvm_abi_sizes() {

@@ -2,7 +2,7 @@ Package {
     name: "blood_hypervisor"
     src: "src"
     entry: "blood_hypervisor.main"
-    caps: [.Fs, .Stdio, .Env]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: []
     ffi: Ffi {
         symbols: [
@@ -19,10 +19,38 @@ Package {
             "bhv_write_stdout_byte",
             "bhv_memcpy_to_guest",
             "bhv_memset_guest",
+            "bhv_atomic_load_u16_acq",
+            "bhv_atomic_store_u16_rel",
+            "bhv_atomic_load_u32_acq",
+            "bhv_atomic_store_u32_rel",
+            "bhv_atomic_load_u64_acq",
+            "bhv_atomic_store_u64_rel",
+            "bhv_memcpy_from_guest",
+            "bhv_vcpu_signals_init",
+            "bhv_vcpu_register_self",
+            "bhv_vcpu_kick_all",
+            "bhv_request_shutdown",
+            "bhv_is_shutdown",
+            "bhv_set_paused",
+            "bhv_is_paused",
+            "bhv_vcpu_enter_pause_barrier",
+            "bhv_wait_all_vcpus_paused",
+            "bhv_ptr_read_u8",
+            "bhv_ptr_write_u8",
+            "bhv_ptr_read_u16_le",
+            "bhv_ptr_read_u32_le",
+            "bhv_ptr_read_u64_le",
+            "bhv_ptr_write_u32_le",
+            "bhv_ptr_write_u64_le",
         ]
         linux: Link {
-            c_sources: ["c_shim/kvm_ioctl.c"]
+            c_sources: [
+                "c_shim/kvm_ioctl.c",
+                "c_shim/guest_atomic.c",
+                "c_shim/vcpu_signal.c",
+            ]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            ld_flags: ["-pthread"]
         }
     }
 }

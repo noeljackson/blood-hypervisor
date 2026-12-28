@@ -185,7 +185,7 @@ pub fn load_pvh_kernel(
     let modlist_addr = if nr_modules > 0u32 { PVH_MODLIST_GPA } else { 0u64 }
     mem.write_u64_le(PVH_START_INFO_GPA + 0x10u64, modlist_addr)?
     mem.write_u64_le(PVH_START_INFO_GPA + 0x18u64, PVH_CMDLINE_GPA)?
-    mem.write_u64_le(PVH_START_INFO_GPA + 0x20u64, 0u64)? // rsdp_paddr = 0
+    mem.write_u64_le(PVH_START_INFO_GPA + 0x20u64, ACPI_RSDP_GPA)?
     mem.write_u64_le(PVH_START_INFO_GPA + 0x28u64, PVH_MEMMAP_GPA)?
     mem.write_u32_le(PVH_START_INFO_GPA + 0x30u64, 3u32)? // memmap_entries = 3
     mem.write_u32_le(PVH_START_INFO_GPA + 0x34u64, 0u32)?
