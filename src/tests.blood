@@ -72,3 +72,20 @@ test "VirtioMmioState ignores out-of-range queue selector safely" {
     assert qs[0u64].size == 256u16 // untouched
 }
 
+test "gpa_to_off_checked rejects wraparound, PCI/MMIO hole, and cross-hole GPAs" {
+    let ram4g = 4u64 * 1024u64 * 1024u64 * 1024u64
+    provide { KvmShim } {
+        // Valid low RAM (<3 GiB) and valid high RAM (>=4 GiB)
+        assert KvmShim.test_gpa_checked(0x1000u64, 4096u64, ram4g) == 0i32
+        assert KvmShim.test_gpa_checked(0x100000000u64, 4096u64, ram4g) == 0i32
+        // Reject PCI/MMIO hole [3 GiB, 4 GiB) even when RAM is 4 GiB
+        assert KvmShim.test_gpa_checked(0xc0000000u64, 4096u64, ram4g) < 0i32
+        assert KvmShim.test_gpa_checked(0xd0000000u64, 16u64, ram4g) < 0i32
+        // Reject span crossing into the PCI/MMIO hole
+        assert KvmShim.test_gpa_checked(0xbffff000u64, 8192u64, ram4g) < 0i32
+        // Reject uint64_t wraparound and out-of-bounds GPAs
+        assert KvmShim.test_gpa_checked(0xfffffffffffffff8u64, 16u64, ram4g) < 0i32
+        assert KvmShim.test_gpa_checked(0x140000000u64, 4096u64, ram4g) < 0i32
+    }
+}
+

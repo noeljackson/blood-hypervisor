@@ -89,6 +89,7 @@ Package {
             "bhv_blk_fast_irq_ack",
             "bhv_blk_fast_get_next_avail",
             "bhv_blk_fast_get_next_used",
+            "bhv_test_gpa_checked",
         ]
         linux: Link {
             c_sources: [

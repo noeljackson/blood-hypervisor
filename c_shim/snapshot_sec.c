@@ -525,6 +525,37 @@ int32_t bhv_landlock_restrict(int32_t ruleset_fd) {
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 
+static _Atomic uint32_t g_seccomp_enabled = 0;
+
+int32_t bhv_seccomp_install_blk_thread(void) {
+    if (!atomic_load_explicit(&g_seccomp_enabled, memory_order_acquire)) return 0;
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),
+        // Ultra-tight 11-syscall allowlist for virtio-blk worker thread:
+        // zero openat, socket, ioctl, mmap, clone, execve!
+        ALLOW_SYSCALL(SYS_poll),
+        ALLOW_SYSCALL(SYS_read),
+        ALLOW_SYSCALL(SYS_write),
+        ALLOW_SYSCALL(SYS_preadv),
+        ALLOW_SYSCALL(SYS_pwritev),
+        ALLOW_SYSCALL(SYS_fdatasync),
+        ALLOW_SYSCALL(SYS_clock_nanosleep),
+        ALLOW_SYSCALL(SYS_nanosleep),
+        ALLOW_SYSCALL(SYS_futex),
+        ALLOW_SYSCALL(SYS_rt_sigreturn),
+        ALLOW_SYSCALL(SYS_exit),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+    };
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    return (int32_t)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+}
+
 int32_t bhv_seccomp_install(void) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
     struct sock_filter filter[] = {
@@ -607,17 +638,22 @@ int32_t bhv_seccomp_install(void) {
         ALLOW_SYSCALL(SYS_sched_yield),
         ALLOW_SYSCALL(SYS_sched_getaffinity),
         ALLOW_SYSCALL(SYS_prctl),
+        ALLOW_SYSCALL(SYS_uname),
         ALLOW_SYSCALL(SYS_getrandom),
         ALLOW_SYSCALL(SYS_exit),
         ALLOW_SYSCALL(SYS_exit_group),
         // Default deny everything else (execve, fork, ptrace, mount, bpf, kexec, etc.)
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     };
     struct sock_fprog prog = {
         .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
         .filter = filter,
     };
-    return (int32_t)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+    int32_t ret = (int32_t)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+    if (ret == 0) {
+        atomic_store_explicit(&g_seccomp_enabled, 1, memory_order_release);
+    }
+    return ret;
 }
 
 int32_t bhv_getpid(void) {

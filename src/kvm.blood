@@ -177,6 +177,7 @@ pub shareable extern service KvmShim {
     fn blk_fast_irq_ack(slot: u32, ack: u32) = "bhv_blk_fast_irq_ack"
     fn blk_fast_get_next_avail(slot: u32) -> u16 = "bhv_blk_fast_get_next_avail"
     fn blk_fast_get_next_used(slot: u32) -> u16 = "bhv_blk_fast_get_next_used"
+    fn test_gpa_checked(gpa: u64, len: u64, mem_size: u64) -> i32 = "bhv_test_gpa_checked"
 }
 
 pub fn assert_kvm_abi_sizes() {

@@ -11,6 +11,18 @@ static inline uint64_t gpa_to_off(uint64_t gpa) {
     return (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
 }
 
+static inline int gpa_to_off_checked(uint64_t gpa, uint64_t len, uint64_t mem_size, uint64_t *out_off) {
+    if (len > mem_size) return -1;
+    if (gpa > UINT64_MAX - len) return -1;
+    uint64_t end_gpa = gpa + len;
+    if (gpa >= 0xc0000000ULL && gpa < 0x100000000ULL) return -1;
+    if (gpa < 0xc0000000ULL && end_gpa > 0xc0000000ULL) return -1;
+    uint64_t off = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+    if (off > mem_size || len > mem_size - off) return -1;
+    *out_off = off;
+    return 0;
+}
+
 uint16_t bhv_atomic_load_u16_acq_at(const uint8_t *base, uint64_t off) {
     return atomic_load_explicit((const _Atomic uint16_t *)(base + gpa_to_off(off)), memory_order_acquire);
 }
@@ -151,8 +163,8 @@ int64_t bhv_blk_rw_iov(
     struct iovec iov[128];
     uint64_t total = 0;
     for (uint32_t i = 0; i < count; i++) {
-        uint64_t off = gpa_to_off(gpas[i]);
-        if (off > mem_size || (uint64_t)lens[i] > mem_size - off) return -1;
+        uint64_t off = 0;
+        if (gpa_to_off_checked(gpas[i], (uint64_t)lens[i], mem_size, &off) < 0) return -1;
         iov[i].iov_base = guest_base + off;
         iov[i].iov_len = (size_t)lens[i];
         total += (uint64_t)lens[i];

@@ -16,6 +16,7 @@
 
 extern uint32_t bhv_is_shutdown(void);
 extern uint32_t bhv_is_paused(void);
+extern int32_t bhv_seccomp_install_blk_thread(void);
 
 #define BHV_MAX_FAST_BLK 8
 #define VRING_DESC_F_NEXT 1U
@@ -50,8 +51,23 @@ typedef struct {
 
 static bhv_fast_blk_t g_fast_blk[BHV_MAX_FAST_BLK];
 
-static inline uint64_t gpa_to_off(uint64_t gpa) {
-    return (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+// Overflow-safe GPA -> guest-RAM offset translation rejecting the 3..4 GiB PCI/MMIO hole
+// and any wraparound or cross-hole spans.
+static inline int gpa_to_off_checked(uint64_t gpa, uint64_t len, uint64_t mem_size, uint64_t *out_off) {
+    if (len > mem_size) return -1;
+    if (gpa > UINT64_MAX - len) return -1;
+    uint64_t end_gpa = gpa + len;
+    if (gpa >= 0xc0000000ULL && gpa < 0x100000000ULL) return -1;
+    if (gpa < 0xc0000000ULL && end_gpa > 0xc0000000ULL) return -1;
+    uint64_t off = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+    if (off > mem_size || len > mem_size - off) return -1;
+    *out_off = off;
+    return 0;
+}
+
+int32_t bhv_test_gpa_checked(uint64_t gpa, uint64_t len, uint64_t mem_size) {
+    uint64_t off = 0;
+    return gpa_to_off_checked(gpa, len, mem_size, &off);
 }
 
 static inline uint16_t ld_u16_acq(const uint8_t *p) {
@@ -66,33 +82,32 @@ static inline void st_u32_rel(uint8_t *p, uint32_t v) {
 
 static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     if (head >= b->qsize) return 0;
-    uint64_t tbl_off = gpa_to_off(b->desc_gpa);
+    uint64_t tbl_off = 0;
     uint32_t tbl_count = b->qsize;
-    uint16_t cur_idx = head;
+    if (gpa_to_off_checked(b->desc_gpa, (uint64_t)tbl_count * 16ULL, b->mem_size, &tbl_off) < 0) return 0;
 
-    uint64_t h_off = tbl_off + (uint64_t)cur_idx * 16ULL;
-    if (h_off + 16ULL > b->mem_size) return 0;
+    uint64_t h_off = tbl_off + (uint64_t)head * 16ULL;
     uint64_t h_addr; uint32_t h_len; uint16_t h_flags, h_next;
     memcpy(&h_addr, b->ram + h_off, 8);
     memcpy(&h_len,  b->ram + h_off + 8, 4);
     memcpy(&h_flags,b->ram + h_off + 12, 2);
     memcpy(&h_next, b->ram + h_off + 14, 2);
 
-    // Support VIRTIO_RING_F_INDIRECT_DESC: descriptor points to an indirect descriptor table
+    // Support VIRTIO_RING_F_INDIRECT_DESC with overflow-safe bounds check
     if (h_flags & VRING_DESC_F_INDIRECT) {
-        uint64_t ind_off = gpa_to_off(h_addr);
-        if (h_len < 32U || (h_len & 15U) != 0 || ind_off + h_len > b->mem_size) return 0;
+        uint64_t ind_off = 0;
+        if (h_len < 32U || (h_len & 15U) != 0) return 0;
+        if (gpa_to_off_checked(h_addr, (uint64_t)h_len, b->mem_size, &ind_off) < 0) return 0;
         tbl_off = ind_off;
         tbl_count = h_len / 16U;
-        cur_idx = 0;
         memcpy(&h_addr, b->ram + tbl_off, 8);
         memcpy(&h_len,  b->ram + tbl_off + 8, 4);
         memcpy(&h_flags,b->ram + tbl_off + 12, 2);
         memcpy(&h_next, b->ram + tbl_off + 14, 2);
     }
 
-    uint64_t h_hva = gpa_to_off(h_addr);
-    if (h_len < 16U || h_hva + 16ULL > b->mem_size) return 0;
+    uint64_t h_hva = 0;
+    if (h_len < 16U || gpa_to_off_checked(h_addr, 16ULL, b->mem_size, &h_hva) < 0) return 0;
 
     uint32_t req_type; uint64_t sector;
     memcpy(&req_type, b->ram + h_hva, 4);
@@ -101,7 +116,7 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     struct iovec iov[512];
     uint32_t niov = 0;
     uint64_t status_off = b->mem_size;
-    uint32_t total_data = 0;
+    uint64_t total_data = 0;
 
     uint16_t flags = h_flags;
     uint16_t next = h_next;
@@ -109,30 +124,35 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
     while ((flags & VRING_DESC_F_NEXT) && steps < 513) {
         if (next >= tbl_count) return 0;
         uint64_t d_off = tbl_off + (uint64_t)next * 16ULL;
-        if (d_off + 16ULL > b->mem_size) return 0;
         uint64_t d_addr; uint32_t d_len; uint16_t d_flags, d_next;
         memcpy(&d_addr, b->ram + d_off, 8);
         memcpy(&d_len,  b->ram + d_off + 8, 4);
         memcpy(&d_flags,b->ram + d_off + 12, 2);
         memcpy(&d_next, b->ram + d_off + 14, 2);
 
-        uint64_t d_hva = gpa_to_off(d_addr);
         if (!(d_flags & VRING_DESC_F_NEXT)) {
-            status_off = d_hva;
+            uint64_t s_off = 0;
+            if (d_len >= 1U && gpa_to_off_checked(d_addr, 1ULL, b->mem_size, &s_off) == 0) {
+                status_off = s_off;
+            }
             break;
         }
-        if (d_hva <= b->mem_size && (uint64_t)d_len <= b->mem_size - d_hva) {
-            uint8_t *base = b->ram + d_hva;
-            // Coalesce contiguous guest-RAM segments to reduce iovec count & memcpy calls
-            if (niov > 0 && ((uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len) == base) {
-                iov[niov - 1].iov_len += (size_t)d_len;
-            } else if (niov < 512) {
-                iov[niov].iov_base = base;
-                iov[niov].iov_len = (size_t)d_len;
-                niov++;
-            }
-            total_data += d_len;
+        uint64_t d_hva = 0;
+        if (gpa_to_off_checked(d_addr, (uint64_t)d_len, b->mem_size, &d_hva) < 0) {
+            return 0;
         }
+        uint8_t *base = b->ram + d_hva;
+        // Coalesce contiguous guest-RAM segments to reduce iovec count & memcpy calls
+        if (niov > 0 && ((uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len) == base) {
+            iov[niov - 1].iov_len += (size_t)d_len;
+        } else if (niov < 512) {
+            iov[niov].iov_base = base;
+            iov[niov].iov_len = (size_t)d_len;
+            niov++;
+        } else {
+            return 0;
+        }
+        total_data += (uint64_t)d_len;
         flags = d_flags;
         next = d_next;
         steps++;
@@ -140,28 +160,31 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
 
     uint8_t status = 0; // OK
     uint32_t written = 1; // status byte
-    uint64_t file_off = sector * 512ULL;
     if (req_type == VIRTIO_BLK_T_IN) {
-        if (niov > 0) {
-            if (b->disk_map && file_off + total_data <= b->disk_size) {
+        if (sector > b->disk_size / 512ULL || total_data > b->disk_size - sector * 512ULL) {
+            status = 1;
+        } else if (niov > 0) {
+            uint64_t file_off = sector * 512ULL;
+            if (b->disk_map) {
                 uint64_t cur = file_off;
                 for (uint32_t i = 0; i < niov; i++) {
                     memcpy(iov[i].iov_base, b->disk_map + cur, iov[i].iov_len);
                     cur += iov[i].iov_len;
                 }
-                written += total_data;
+                written += (uint32_t)total_data;
             } else {
                 ssize_t n = preadv(b->disk_fd, iov, (int)niov, (off_t)file_off);
-                if (n < 0) status = 1; else written += total_data;
+                if (n < 0) status = 1; else written += (uint32_t)total_data;
             }
         }
     } else if (req_type == VIRTIO_BLK_T_OUT) {
-        if (b->readonly) {
+        if (b->readonly || sector > b->disk_size / 512ULL || total_data > b->disk_size - sector * 512ULL) {
             status = 1;
         } else if (niov > 0) {
+            uint64_t file_off = sector * 512ULL;
             // pwritev allocates contiguous extents/shmem pages in a single syscall instead of
             // triggering per-4KiB page faults on sparse mmap files, while staying coherent
-            // with zero-syscall mmap reads.
+            // with zero-syscall PROT_READ mmap reads.
             ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
             if (n < 0) status = 1;
         }
@@ -190,6 +213,15 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
 
 static void *blk_fast_worker(void *arg) {
     bhv_fast_blk_t *b = (bhv_fast_blk_t *)arg;
+    // Lock down this worker thread to an 11-syscall Seccomp-BPF allowlist
+    (void)bhv_seccomp_install_blk_thread();
+
+    uint64_t avail_off = 0, used_off = 0;
+    if (gpa_to_off_checked(b->avail_gpa, 4ULL + (uint64_t)b->qsize * 2ULL, b->mem_size, &avail_off) < 0 ||
+        gpa_to_off_checked(b->used_gpa,  4ULL + (uint64_t)b->qsize * 8ULL, b->mem_size, &used_off) < 0) {
+        return NULL;
+    }
+
     struct pollfd pfd = { .fd = b->kick_fd, .events = POLLIN, .revents = 0 };
     while (!bhv_is_shutdown()) {
         if (bhv_is_paused()) {
@@ -204,8 +236,6 @@ static void *blk_fast_worker(void *arg) {
 
         uint16_t na = atomic_load_explicit(&b->next_avail, memory_order_relaxed);
         uint16_t nu = atomic_load_explicit(&b->next_used, memory_order_relaxed);
-        uint64_t avail_off = gpa_to_off(b->avail_gpa);
-        uint64_t used_off = gpa_to_off(b->used_gpa);
         int did = 0;
         for (;;) {
             uint16_t avail_idx = ld_u16_acq(b->ram + avail_off + 2ULL);
@@ -238,7 +268,11 @@ int32_t bhv_blk_fast_activate(
     uint64_t desc_gpa, uint64_t avail_gpa, uint64_t used_gpa, uint16_t qsize,
     uint16_t next_avail, uint16_t next_used, const char *serial
 ) {
-    if (slot >= BHV_MAX_FAST_BLK || qsize == 0) return -1;
+    if (slot >= BHV_MAX_FAST_BLK || qsize == 0 || (qsize & (qsize - 1U)) != 0) return -1;
+    uint64_t tmp_off = 0;
+    if (gpa_to_off_checked(desc_gpa,  (uint64_t)qsize * 16ULL, mem_size, &tmp_off) < 0) return -1;
+    if (gpa_to_off_checked(avail_gpa, 4ULL + (uint64_t)qsize * 2ULL, mem_size, &tmp_off) < 0) return -1;
+    if (gpa_to_off_checked(used_gpa,  4ULL + (uint64_t)qsize * 8ULL, mem_size, &tmp_off) < 0) return -1;
     bhv_fast_blk_t *b = &g_fast_blk[slot];
     if (b->active) return 0;
 
@@ -286,12 +320,14 @@ int32_t bhv_blk_fast_activate(
     b->ram = ram;
     b->mem_size = mem_size;
     struct stat st;
-    if (fstat(disk_fd, &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(16ULL * 1024 * 1024 * 1024)) {
-        int prot = readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
-        void *dm = mmap(NULL, (size_t)st.st_size, prot, MAP_SHARED, disk_fd, 0);
-        if (dm != MAP_FAILED) {
-            b->disk_map = (uint8_t *)dm;
-            b->disk_size = (uint64_t)st.st_size;
+    if (fstat(disk_fd, &st) == 0 && st.st_size > 0) {
+        b->disk_size = (uint64_t)st.st_size;
+        if (st.st_size <= (off_t)(16ULL * 1024 * 1024 * 1024)) {
+            // Map strictly PROT_READ: writes always go through pwritev()
+            void *dm = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, disk_fd, 0);
+            if (dm != MAP_FAILED) {
+                b->disk_map = (uint8_t *)dm;
+            }
         }
     }
     b->desc_gpa = desc_gpa;
