@@ -1,0 +1,188 @@
+namespace blood_hypervisor
+
+pub struct ApiThreadArg {
+    pub listen_fd: i32,
+    pub vm_fd: i32,
+    pub memfd: i32,
+    pub vcpus: u32,
+    pub guest_mem: GuestMem,
+    pub config_json: str,
+}
+
+priv fn send_http(cfd: i32, status_line: str, body: str) needs { KvmShim } {
+    let bbytes = std.bytes.of_str(body)
+    let resp = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nContent-Length: ${bbytes.len()}\r\nConnection: close\r\n\r\n$body"
+    let rbytes = std.bytes.of_str(resp)
+    let _ = KvmShim.fd_write_all(cfd, rbytes.view_of(), rbytes.len())
+}
+
+priv fn extract_json_str(body: str, key: str) -> Option<str> {
+    let needle = "\"$key\""
+    let b = std.bytes.of_str(body)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0u64 || b.len() < n.len() { return .None }
+    let i = 0u64
+    while i + n.len() <= b.len() {
+        let matched = true
+        let j = 0u64
+        while j < n.len() {
+            if b[i + j] != n[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            // Scan forward past ':' and opening '"'
+            let p = i + n.len()
+            while p < b.len() && b[p] != 0x3au8 { p += 1u64 } // ':'
+            if p >= b.len() { return .None }
+            p += 1u64
+            while p < b.len() && b[p] != 0x22u8 { p += 1u64 } // '"'
+            if p >= b.len() { return .None }
+            p += 1u64
+            let start = p
+            while p < b.len() && b[p] != 0x22u8 { p += 1u64 }
+            if p > b.len() { return .None }
+            return .Some(std.text.from_utf8_lossy(b.view_of()[start .. p]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim } {
+    defer KvmShim.close(cfd)
+    let buf = std.Vec.zeroed_u8(16384u64)
+    let got = 0u64
+    let tries = 0u32
+    while got < 16384u64 && tries < 50u32 {
+        let r = KvmShim.fd_read_nb(cfd, mut buf.view_of_mut(), 16384u64)
+        if r > 0i64 {
+            got = r.to_u64()
+            break
+        } else if r == -1i64 {
+            KvmShim.sleep_ms(2u32)
+            tries += 1u32
+        } else {
+            break
+        }
+    }
+    if got == 0u64 { return }
+    let req = std.text.from_utf8_lossy(buf.view_of()[0u64 .. got])
+
+    // Split request line and body
+    let body = ""
+    let b_idx = 0u64
+    while b_idx + 4u64 <= got {
+        if buf[b_idx] == 13u8 && buf[b_idx + 1u64] == 10u8
+            && buf[b_idx + 2u64] == 13u8 && buf[b_idx + 3u64] == 10u8
+        {
+            body = std.text.from_utf8_lossy(buf.view_of()[b_idx + 4u64 .. got])
+            break
+        }
+        b_idx += 1u64
+    }
+
+    if req.starts_with("GET /api/v1/vmm.ping ") {
+        let pid = KvmShim.getpid()
+        send_http(cfd, "200 OK", "{\"version\":\"blood-hypervisor 0.1.0\",\"pid\":$pid}")
+    } else if req.starts_with("GET /api/v1/vm.info ") {
+        let state = if KvmShim.is_paused() != 0u32 { "Paused" } else { "Running" }
+        send_http(cfd, "200 OK", "{\"state\":\"$state\",\"memory_actual_size\":${arg.guest_mem.size}}")
+    } else if req.starts_with("PUT /api/v1/vm.pause ") {
+        KvmShim.set_paused(1u32)
+        let ok = KvmShim.wait_all_vcpus_paused(5000u32)
+        if ok != 0u32 {
+            send_http(cfd, "204 No Content", "")
+        } else {
+            send_http(cfd, "500 Internal Server Error", "[\"Timed out pausing vCPUs\"]")
+        }
+    } else if req.starts_with("PUT /api/v1/vm.resume ") {
+        KvmShim.set_paused(0u32)
+        send_http(cfd, "204 No Content", "")
+    } else if req.starts_with("PUT /api/v1/vm.snapshot ") {
+        if KvmShim.is_paused() == 0u32 {
+            send_http(cfd, "500 Internal Server Error", "[\"VM must be paused before snapshot\"]")
+            return
+        }
+        let .Some(dest_url) = extract_json_str(body, "destination_url") else {
+            send_http(cfd, "400 Bad Request", "[\"Missing destination_url\"]")
+            return
+        }
+        let dir = if dest_url.starts_with("file://") {
+            dest_url[7u64 .. dest_url.len()].clone()
+        } else {
+            dest_url
+        }
+        let cfg_path = "$dir/config.json"
+        let state_path = "$dir/state.bin"
+        let mem_path = "$dir/memory-ranges"
+
+        let w_cfg = try std.sys.Fs.write(cfg_path, std.bytes.of_str(arg.config_json))
+        if w_cfg is .Err(_) {
+            send_http(cfd, "500 Internal Server Error", "[\"Failed to write config.json: Permission denied\"]")
+            return
+        }
+        let st_ok = provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(state_path) ?? c""
+            KvmShim.snapshot_save_state(arg.vm_fd, arg.vcpus, cs)
+        }
+        if st_ok < 0i32 {
+            send_http(cfd, "500 Internal Server Error", "[\"Failed to save KVM state\"]")
+            return
+        }
+        let mem_ok = provide { std.mem.Arena } {
+            let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+            KvmShim.snapshot_write_memory(arg.memfd, arg.guest_mem.base, arg.guest_mem.size, cm)
+        }
+        if mem_ok < 0i32 {
+            send_http(cfd, "500 Internal Server Error", "[\"Failed to write sparse memory-ranges\"]")
+            return
+        }
+        send_http(cfd, "204 No Content", "")
+    } else if req.starts_with("PUT /api/v1/vm.add-disk ") {
+        let .Some(dpath) = extract_json_str(body, "path") else {
+            send_http(cfd, "400 Bad Request", "[\"Missing disk path\"]")
+            return
+        }
+        let fd_res = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(dpath) ?? c""
+            try KvmShim.open_disk(cp, 1u32, 0u32)
+        }
+        match fd_res {
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EACCES || code == std.os.EPERM {
+                    send_http(cfd, "500 Internal Server Error", "[\"Error adding disk: Permission denied (os error $code)\"]")
+                } else {
+                    send_http(cfd, "500 Internal Server Error", "[\"Error adding disk: os error $code\"]")
+                }
+            }
+            .Ok(fd) => {
+                let _ = KvmShim.close(fd)
+                send_http(cfd, "500 Internal Server Error", "[\"Hotplug disk addition not enabled\"]")
+            }
+        }
+    } else if req.starts_with("PUT /api/v1/vm.shutdown ") || req.starts_with("PUT /api/v1/vmm.shutdown ") {
+        send_http(cfd, "204 No Content", "")
+        KvmShim.request_shutdown()
+    } else {
+        send_http(cfd, "404 Not Found", "[\"Unknown endpoint\"]")
+    }
+}
+
+pub fn api_server_loop(move arg: ApiThreadArg) -> u64 needs { std.sys.Fs, KvmShim } {
+    defer KvmShim.close(arg.listen_fd)
+    let handled = 0u64
+    loop {
+        if KvmShim.is_shutdown() != 0u32 { break }
+        let cfd = KvmShim.unix_accept_nb(arg.listen_fd)
+        if cfd >= 0i32 {
+            handle_api_conn(cfd, arg)
+            handled += 1u64
+        } else {
+            KvmShim.sleep_ms(5u32)
+        }
+    }
+    handled
+}

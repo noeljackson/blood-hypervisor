@@ -49,12 +49,35 @@ Package {
             "bhv_is_paused",
             "bhv_vcpu_enter_pause_barrier",
             "bhv_wait_all_vcpus_paused",
+            "bhv_create_guest_memfd",
+            "bhv_unix_listen",
+            "bhv_unix_accept_nb",
+            "bhv_unix_connect_nb",
+            "bhv_fd_read_nb",
+            "bhv_fd_write_all",
+            "bhv_unix_send_with_fd",
+            "bhv_sleep_ms",
+            "bhv_vcpu_fd_clear_all",
+            "bhv_vcpu_fd_register",
+            "bhv_snapshot_save_state",
+            "bhv_snapshot_load_state_file",
+            "bhv_snapshot_apply_vm_state",
+            "bhv_snapshot_apply_vcpu_state",
+            "bhv_snapshot_write_memory",
+            "bhv_snapshot_load_memory",
+            "bhv_landlock_create",
+            "bhv_landlock_add_path",
+            "bhv_landlock_restrict",
+            "bhv_seccomp_install",
+            "bhv_getpid",
         ]
         linux: Link {
             c_sources: [
                 "c_shim/kvm_ioctl.c",
                 "c_shim/guest_atomic.c",
                 "c_shim/vcpu_signal.c",
+                "c_shim/vsock_net.c",
+                "c_shim/snapshot_sec.c",
             ]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
             ld_flags: ["-pthread"]

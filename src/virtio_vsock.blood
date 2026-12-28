@@ -1,0 +1,408 @@
+namespace blood_hypervisor
+
+const VSOCK_HOST_CID: u64         = 2u64
+const VSOCK_TYPE_STREAM: u16      = 1u16
+const VSOCK_HDR_LEN: u64          = 44u64
+const VSOCK_BUF_ALLOC: u32        = 65536u32
+
+const VSOCK_OP_REQUEST: u16       = 1u16
+const VSOCK_OP_RESPONSE: u16      = 2u16
+const VSOCK_OP_RST: u16           = 3u16
+const VSOCK_OP_SHUTDOWN: u16      = 4u16
+const VSOCK_OP_RW: u16            = 5u16
+const VSOCK_OP_CREDIT_UPDATE: u16 = 6u16
+const VSOCK_OP_CREDIT_REQUEST: u16 = 7u16
+
+pub struct VsockSpec {
+    pub cid: u64,
+    pub socket_path: str,
+    pub id: str,
+}
+
+@derive(Copy)
+struct VsockConn {
+    host_port: u32,
+    guest_port: u32,
+    fd: i32,
+    established: bool,
+    fwd_cnt: u32,
+    peer_buf_alloc: u32,
+    peer_fwd_cnt: u32,
+    tx_cnt: u32,
+}
+
+struct PendingRx {
+    src_port: u32,
+    dst_port: u32,
+    op: u16,
+    flags: u32,
+    fwd_cnt: u32,
+    payload: Vec<u8>,
+}
+
+pub struct VirtioVsock {
+    pub mmio: VirtioMmioState,
+    pub q_rx: VirtQueue,
+    pub q_tx: VirtQueue,
+    pub q_ev: VirtQueue,
+    pub guest_cid: u64,
+    pub socket_path: str,
+    pub id: str,
+    pub listen_fd: i32,
+    pub next_host_port: u32,
+    pub conns: Vec<VsockConn>,
+    pub rx_pending: Vec<PendingRx>,
+}
+
+pub fn VirtioVsock.open(spec: VsockSpec, irq: u32) -> VirtioVsock needs { KvmShim } fails { std.os.Errno } {
+    let listen_fd = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(spec.socket_path) ?? c""
+        KvmShim.unix_listen(cpath)?
+    }
+    VirtioVsock {
+        mmio: VirtioMmioState.new(VIRTIO_ID_VSOCK, irq, 0u64),
+        q_rx: VirtQueue.new(256u16),
+        q_tx: VirtQueue.new(256u16),
+        q_ev: VirtQueue.new(16u16),
+        guest_cid: spec.cid,
+        socket_path: spec.socket_path.clone(),
+        id: spec.id.clone(),
+        listen_fd,
+        next_host_port: 10000u32,
+        conns: Vec.new(),
+        rx_pending: Vec.new(),
+    }
+}
+
+pub fn VirtioVsock.read_config(vs: VirtioVsock, off: u64, len: u64) -> u64 {
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let b: u64 = if pos < 8u64 {
+            (vs.guest_cid >> (pos * 8u64)) & 0xffu64
+        } else {
+            0u64
+        }
+        val = val | (b << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioVsock.mmio_read(vs: VirtioVsock, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return vs.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [vs.q_rx, vs.q_tx, vs.q_ev]
+    vs.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioVsock.mmio_write(
+    mut vs: VirtioVsock,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [vs.q_rx, vs.q_tx, vs.q_ev]
+    let notify = vs.mmio.write_reg(off, val, mut qs)
+    vs.q_rx = qs[0u64]
+    vs.q_tx = qs[1u64]
+    vs.q_ev = qs[2u64]
+    if notify is .Some(qidx) {
+        if qidx == 1u32 {
+            vs.process_tx(vm_fd, mem)
+        } else if qidx == 0u32 {
+            vs.flush_rx(vm_fd, mem)
+        }
+    }
+}
+
+priv fn VirtioVsock.find_conn(vs: VirtioVsock, host_port: u32, guest_port: u32) -> Option<u64> {
+    let i = 0u64
+    while i < vs.conns.len() {
+        if vs.conns[i].host_port == host_port && vs.conns[i].guest_port == guest_port {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn VirtioVsock.enqueue_rx(
+    mut vs: VirtioVsock,
+    src_port: u32,
+    dst_port: u32,
+    op: u16,
+    flags: u32,
+    fwd_cnt: u32,
+    move payload: Vec<u8>,
+) {
+    vs.rx_pending.push(PendingRx { src_port, dst_port, op, flags, fwd_cnt, payload })
+}
+
+priv fn VirtioVsock.process_tx(mut vs: VirtioVsock, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did_work = false
+    loop {
+        let .Some(head) = vs.q_tx.pop_avail(mem) else { break }
+        vs.handle_tx_chain(mem, head)
+        vs.q_tx.push_used(mem, head, 0u32)
+        did_work = true
+    }
+    if did_work {
+        vs.mmio.raise_irq(vm_fd)
+    }
+    vs.flush_rx(vm_fd, mem)
+}
+
+priv fn VirtioVsock.handle_tx_chain(mut vs: VirtioVsock, mem: GuestMem, head: u16) needs { KvmShim } {
+    let .Some(hdr_d) = vs.q_tx.read_desc(mem, head) else { return }
+    if hdr_d.len.to_u64() < VSOCK_HDR_LEN || hdr_d.addr + VSOCK_HDR_LEN > mem.size {
+        return
+    }
+    let dst_cid = KvmShim.ptr_read_u64_le(mem.base, hdr_d.addr + 8u64)
+    let src_port = KvmShim.ptr_read_u32_le(mem.base, hdr_d.addr + 16u64)
+    let dst_port = KvmShim.ptr_read_u32_le(mem.base, hdr_d.addr + 20u64)
+    let payload_len = KvmShim.ptr_read_u32_le(mem.base, hdr_d.addr + 24u64)
+    let op = KvmShim.ptr_read_u16_le(mem.base, hdr_d.addr + 30u64)
+    let peer_buf_alloc = KvmShim.ptr_read_u32_le(mem.base, hdr_d.addr + 36u64)
+    let peer_fwd_cnt = KvmShim.ptr_read_u32_le(mem.base, hdr_d.addr + 40u64)
+
+    if dst_cid != VSOCK_HOST_CID {
+        vs.enqueue_rx(dst_port, src_port, VSOCK_OP_RST, 0u32, 0u32, Vec.new())
+        return
+    }
+
+    if op == VSOCK_OP_REQUEST {
+        // Guest connecting to host port `dst_port`: connect to `<socket_path>_<dst_port>`
+        let target_path = "${vs.socket_path}_$dst_port"
+        let fd_res = provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(target_path) ?? c""
+            try KvmShim.unix_connect_nb(cpath)
+        }
+        match fd_res {
+            .Ok(fd) => {
+                vs.conns.push(VsockConn {
+                    host_port: dst_port,
+                    guest_port: src_port,
+                    fd,
+                    established: true,
+                    fwd_cnt: 0u32,
+                    peer_buf_alloc,
+                    peer_fwd_cnt,
+                    tx_cnt: 0u32,
+                })
+                vs.enqueue_rx(dst_port, src_port, VSOCK_OP_RESPONSE, 0u32, 0u32, Vec.new())
+            }
+            .Err(_) => {
+                vs.enqueue_rx(dst_port, src_port, VSOCK_OP_RST, 0u32, 0u32, Vec.new())
+            }
+        }
+    } else if op == VSOCK_OP_RESPONSE {
+        if vs.find_conn(dst_port, src_port) is .Some(idx) {
+            let c = vs.conns[idx]
+            c.established = true
+            c.peer_buf_alloc = peer_buf_alloc
+            c.peer_fwd_cnt = peer_fwd_cnt
+            vs.conns[idx] = c
+            let ok_msg = std.bytes.of_str("OK ${c.host_port}\n")
+            let _ = KvmShim.fd_write_all(c.fd, ok_msg.view_of(), ok_msg.len())
+        }
+    } else if op == VSOCK_OP_RW {
+        if vs.find_conn(dst_port, src_port) is .Some(idx) {
+            let c = vs.conns[idx]
+            // Collect payload bytes from chained descriptors (or remainder of hdr_d)
+            let rem = payload_len.to_u64()
+            if hdr_d.len.to_u64() > VSOCK_HDR_LEN && rem > 0u64 {
+                let take = hdr_d.len.to_u64() - VSOCK_HDR_LEN
+                let n = if take < rem { take } else { rem }
+                if hdr_d.addr + VSOCK_HDR_LEN + n <= mem.size {
+                    let tmp = std.Vec.zeroed_u8(n)
+                    KvmShim.memcpy_from_guest_at(mut tmp.view_of_mut(), mem.base, hdr_d.addr + VSOCK_HDR_LEN, n)
+                    let _ = KvmShim.fd_write_all(c.fd, tmp.view_of(), n)
+                    c.fwd_cnt += n.to_u32()
+                    rem -= n
+                }
+            }
+            let cur = hdr_d
+            let steps = 0u32
+            while rem > 0u64 && (cur.flags & VRING_DESC_F_NEXT) != 0u16 && steps < 64u32 {
+                let .Some(nxt) = vs.q_tx.read_desc(mem, cur.next) else { break }
+                let n = if nxt.len.to_u64() < rem { nxt.len.to_u64() } else { rem }
+                if n > 0u64 && nxt.addr + n <= mem.size {
+                    let tmp = std.Vec.zeroed_u8(n)
+                    KvmShim.memcpy_from_guest_at(mut tmp.view_of_mut(), mem.base, nxt.addr, n)
+                    let _ = KvmShim.fd_write_all(c.fd, tmp.view_of(), n)
+                    c.fwd_cnt += n.to_u32()
+                    rem -= n
+                }
+                cur = nxt
+                steps += 1u32
+            }
+            vs.conns[idx] = c
+            vs.enqueue_rx(dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, 0u32, c.fwd_cnt, Vec.new())
+        }
+    } else if op == VSOCK_OP_CREDIT_REQUEST {
+        if vs.find_conn(dst_port, src_port) is .Some(idx) {
+            let c = vs.conns[idx]
+            vs.enqueue_rx(dst_port, src_port, VSOCK_OP_CREDIT_UPDATE, 0u32, c.fwd_cnt, Vec.new())
+        }
+    } else if op == VSOCK_OP_CREDIT_UPDATE {
+        if vs.find_conn(dst_port, src_port) is .Some(idx) {
+            let c = vs.conns[idx]
+            c.peer_buf_alloc = peer_buf_alloc
+            c.peer_fwd_cnt = peer_fwd_cnt
+            vs.conns[idx] = c
+        }
+    } else if op == VSOCK_OP_SHUTDOWN || op == VSOCK_OP_RST {
+        if vs.find_conn(dst_port, src_port) is .Some(idx) {
+            let c = vs.conns[idx]
+            let _ = KvmShim.close(c.fd)
+            let _ = try vs.conns.swap_remove(idx)
+            if op == VSOCK_OP_SHUTDOWN {
+                vs.enqueue_rx(dst_port, src_port, VSOCK_OP_RST, 0u32, 0u32, Vec.new())
+            }
+        }
+    }
+}
+
+pub fn VirtioVsock.poll_host(mut vs: VirtioVsock, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    // 1. Accept new host -> guest connections on listen_fd ("CONNECT <port>\n")
+    loop {
+        let cfd = KvmShim.unix_accept_nb(vs.listen_fd)
+        if cfd < 0i32 { break }
+        // Read up to 64 bytes for "CONNECT <port>\n" (short bounded wait)
+        let line_buf = std.Vec.zeroed_u8(64u64)
+        let got = 0u64
+        let tries = 0u32
+        while got < 64u64 && tries < 20u32 {
+            let r = KvmShim.fd_read_nb(cfd, mut line_buf.view_of_mut(), 64u64)
+            if r > 0i64 {
+                got = r.to_u64()
+                break
+            } else if r == -1i64 {
+                KvmShim.sleep_ms(1u32)
+                tries += 1u32
+            } else {
+                break
+            }
+        }
+        let line = std.text.from_utf8_lossy(line_buf.view_of()[0u64 .. got]).trim()
+        if line.starts_with("CONNECT ") {
+            let port_str = line[8u64 .. line.len()].trim()
+            if (try std.num.parse_u64(port_str)).ok() is .Some(gp) {
+                let hport = vs.next_host_port
+                vs.next_host_port += 1u32
+                vs.conns.push(VsockConn {
+                    host_port: hport,
+                    guest_port: gp.to_u32(),
+                    fd: cfd,
+                    established: false,
+                    fwd_cnt: 0u32,
+                    peer_buf_alloc: VSOCK_BUF_ALLOC,
+                    peer_fwd_cnt: 0u32,
+                    tx_cnt: 0u32,
+                })
+                vs.enqueue_rx(hport, gp.to_u32(), VSOCK_OP_REQUEST, 0u32, 0u32, Vec.new())
+            } else {
+                let _ = KvmShim.close(cfd)
+            }
+        } else {
+            let _ = KvmShim.close(cfd)
+        }
+    }
+
+    // 2. Poll established host connection FDs for data to forward to guest RX
+    let i = 0u64
+    while i < vs.conns.len() {
+        let c = vs.conns[i]
+        if c.established {
+            let buf = std.Vec.zeroed_u8(4096u64)
+            let r = KvmShim.fd_read_nb(c.fd, mut buf.view_of_mut(), 4096u64)
+            if r > 0i64 {
+                let n = r.to_u64()
+                let payload = buf.view_of()[0u64 .. n].to_vec()
+                c.tx_cnt += n.to_u32()
+                vs.conns[i] = c
+                vs.enqueue_rx(c.host_port, c.guest_port, VSOCK_OP_RW, 0u32, c.fwd_cnt, move payload)
+                i += 1u64
+            } else if r == 0i64 || r == -2i64 {
+                let _ = KvmShim.close(c.fd)
+                let _ = try vs.conns.swap_remove(i)
+                vs.enqueue_rx(c.host_port, c.guest_port, VSOCK_OP_SHUTDOWN, 3u32, c.fwd_cnt, Vec.new())
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+
+    vs.flush_rx(vm_fd, mem)
+}
+
+pub fn VirtioVsock.flush_rx(mut vs: VirtioVsock, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    if !vs.q_rx.ready || vs.rx_pending.len() == 0u64 { return }
+    let did_work = false
+    while vs.rx_pending.len() > 0u64 {
+        let .Some(head) = vs.q_rx.pop_avail(mem) else { break }
+        let .Ok(pkt) = try vs.rx_pending.remove(0u64) else { break }
+        let written = vs.write_rx_chain(mem, head, pkt)
+        vs.q_rx.push_used(mem, head, written)
+        did_work = true
+    }
+    if did_work {
+        vs.mmio.raise_irq(vm_fd)
+    }
+}
+
+priv fn VirtioVsock.write_rx_chain(vs: VirtioVsock, mem: GuestMem, head: u16, pkt: PendingRx) -> u32 needs { KvmShim } {
+    let .Some(hdr_d) = vs.q_rx.read_desc(mem, head) else { return 0u32 }
+    if hdr_d.len.to_u64() < VSOCK_HDR_LEN || hdr_d.addr + VSOCK_HDR_LEN > mem.size {
+        return 0u32
+    }
+    let plen = pkt.payload.len().to_u32()
+    // Write 44-byte virtio_vsock_hdr
+    KvmShim.ptr_write_u64_le(mem.base, hdr_d.addr + 0u64, VSOCK_HOST_CID)
+    KvmShim.ptr_write_u64_le(mem.base, hdr_d.addr + 8u64, vs.guest_cid)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 16u64, pkt.src_port)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 20u64, pkt.dst_port)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 24u64, plen)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 28u64, VSOCK_TYPE_STREAM.to_u32() | (pkt.op.to_u32() << 16u32))
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 32u64, pkt.flags)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 36u64, VSOCK_BUF_ALLOC)
+    KvmShim.ptr_write_u32_le(mem.base, hdr_d.addr + 40u64, pkt.fwd_cnt)
+
+    let written = VSOCK_HDR_LEN
+    let offset = 0u64
+    let rem = pkt.payload.len()
+
+    // Some Linux drivers pack header + payload in one descriptor, others chain a second descriptor
+    if hdr_d.len.to_u64() > VSOCK_HDR_LEN && rem > 0u64 {
+        let cap = hdr_d.len.to_u64() - VSOCK_HDR_LEN
+        let n = if cap < rem { cap } else { rem }
+        if hdr_d.addr + VSOCK_HDR_LEN + n <= mem.size {
+            KvmShim.memcpy_to_guest_at(mem.base, hdr_d.addr + VSOCK_HDR_LEN, pkt.payload.view_of()[offset .. offset + n], n)
+            offset += n
+            rem -= n
+            written += n
+        }
+    }
+    let cur = hdr_d
+    let steps = 0u32
+    while rem > 0u64 && (cur.flags & VRING_DESC_F_NEXT) != 0u16 && steps < 64u32 {
+        let .Some(nxt) = vs.q_rx.read_desc(mem, cur.next) else { break }
+        let n = if nxt.len.to_u64() < rem { nxt.len.to_u64() } else { rem }
+        if n > 0u64 && nxt.addr + n <= mem.size {
+            KvmShim.memcpy_to_guest_at(mem.base, nxt.addr, pkt.payload.view_of()[offset .. offset + n], n)
+            offset += n
+            rem -= n
+            written += n
+        }
+        cur = nxt
+        steps += 1u32
+    }
+    written.to_u32()
+}

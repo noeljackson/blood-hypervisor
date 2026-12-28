@@ -1,14 +1,27 @@
 namespace blood_hypervisor
 
+struct LandlockRule {
+    path: str,
+    allow_write: bool,
+}
+
 struct CliConfig {
-    kernel: str,
+    kernel: Option<str>,
     initramfs: Option<str>,
     cmdline: str,
     vcpus: u32,
     memory_mib: u64,
+    shared_memory: bool,
     serial_enabled: bool,
     disks: Vec<DiskSpec>,
     rng_src: Option<str>,
+    vsock: Option<VsockSpec>,
+    fs_devs: Vec<FsSpec>,
+    api_socket: Option<str>,
+    restore_dir: Option<str>,
+    seccomp_enable: bool,
+    landlock_enable: bool,
+    landlock_rules: Vec<LandlockRule>,
 }
 
 priv fn parse_kv_str(spec: str, key: str) -> Option<str> {
@@ -49,15 +62,36 @@ priv fn parse_disk_spec(spec: str, idx: u64) -> Option<DiskSpec> {
     .Some(DiskSpec { path, id, serial, readonly, direct })
 }
 
+priv fn parse_vsock_spec(spec: str) -> Option<VsockSpec> {
+    let cid = parse_kv_u64(spec, "cid") ?? 3u64
+    let .Some(socket_path) = parse_kv_str(spec, "socket") else { return .None }
+    let id = parse_kv_str(spec, "id") ?? "cw-vsock"
+    .Some(VsockSpec { cid, socket_path, id })
+}
+
+priv fn parse_fs_spec(spec: str) -> Option<FsSpec> {
+    let .Some(tag) = parse_kv_str(spec, "tag") else { return .None }
+    let .Some(socket_path) = parse_kv_str(spec, "socket") else { return .None }
+    .Some(FsSpec { tag, socket_path })
+}
+
 priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let kernel: Option<str> = .None
     let initramfs: Option<str> = .None
-    let cmdline = "console=ttyS0 earlyprintk=ttyS0,keep rdinit=/init reboot=k panic=-1"
+    let cmdline = "console=ttyS0 rdinit=/init reboot=k panic=-1"
     let vcpus = 1u32
     let memory_mib = 256u64
+    let shared_memory = false
     let serial_enabled = true
     let disks: Vec<DiskSpec> = Vec.new()
     let rng_src: Option<str> = .None
+    let vsock: Option<VsockSpec> = .None
+    let fs_devs: Vec<FsSpec> = Vec.new()
+    let api_socket: Option<str> = .None
+    let restore_dir: Option<str> = .None
+    let seccomp_enable = false
+    let landlock_enable = false
+    let landlock_rules: Vec<LandlockRule> = Vec.new()
 
     let i = 0u64
     while i < args.len() {
@@ -79,6 +113,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
         } else if flag == "--memory" && i + 1u64 < args.len() {
             let spec = args[i + 1u64]
             memory_mib = parse_kv_u64(spec, "size") ?? 256u64
+            shared_memory = parse_kv_bool(spec, "shared", false)
             i += 2u64
         } else if flag == "--memory-mib" && i + 1u64 < args.len() {
             memory_mib = std.num.parse_u64(args[i + 1u64]) ?? 256u64
@@ -92,16 +127,66 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
             let src = parse_kv_str(args[i + 1u64], "src") ?? "/dev/urandom"
             rng_src = .Some(src)
             i += 2u64
+        } else if flag == "--vsock" && i + 1u64 < args.len() {
+            vsock = parse_vsock_spec(args[i + 1u64])
+            i += 2u64
+        } else if flag == "--fs" && i + 1u64 < args.len() {
+            if parse_fs_spec(args[i + 1u64]) is .Some(fs) {
+                fs_devs.push(move fs)
+                shared_memory = true
+            }
+            i += 2u64
+        } else if flag == "--api-socket" && i + 1u64 < args.len() {
+            let spec = args[i + 1u64]
+            let p = parse_kv_str(spec, "path") ?? spec.clone()
+            api_socket = .Some(p)
+            i += 2u64
+        } else if flag == "--restore" && i + 1u64 < args.len() {
+            let spec = args[i + 1u64]
+            let url = parse_kv_str(spec, "source_url") ?? spec.clone()
+            let dir = if url.starts_with("file://") { url[7u64 .. url.len()].clone() } else { url }
+            restore_dir = .Some(dir)
+            i += 2u64
         } else if flag == "--serial" && i + 1u64 < args.len() {
             serial_enabled = args[i + 1u64] != "null"
+            i += 2u64
+        } else if flag == "--console" && i + 1u64 < args.len() {
+            i += 2u64
+        } else if flag == "--seccomp" && i + 1u64 < args.len() {
+            seccomp_enable = args[i + 1u64] == "true"
+            i += 2u64
+        } else if flag == "--landlock" {
+            landlock_enable = true
+            i += 1u64
+        } else if flag == "--landlock-rules" && i + 1u64 < args.len() {
+            let spec = args[i + 1u64]
+            if parse_kv_str(spec, "path") is .Some(p) {
+                let acc = parse_kv_str(spec, "access") ?? "ro"
+                let rw = acc == "rw"
+                landlock_rules.push(LandlockRule { path: p, allow_write: rw })
+            }
             i += 2u64
         } else {
             i += 1u64
         }
     }
 
-    let .Some(k) = move kernel else { return .None }
-    .Some(CliConfig { kernel: k, initramfs, cmdline, vcpus, memory_mib, serial_enabled, disks, rng_src })
+    if kernel is .None && restore_dir is .None {
+        return .None
+    }
+    .Some(CliConfig {
+        kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
+        serial_enabled, disks, rng_src, vsock, fs_devs, api_socket,
+        restore_dir, seccomp_enable, landlock_enable, landlock_rules,
+    })
+}
+
+priv fn build_config_json(cfg: CliConfig) -> str {
+    let mem_bytes = cfg.memory_mib * 1024u64 * 1024u64
+    let shared_str = if cfg.shared_memory { "true" } else { "false" }
+    let ll_str = if cfg.landlock_enable { "true" } else { "false" }
+    let ser_mode = if cfg.serial_enabled { "Tty" } else { "Null" }
+    "{\"cpus\":{\"boot_vcpus\":${cfg.vcpus},\"max_vcpus\":${cfg.vcpus}},\"memory\":{\"size\":$mem_bytes,\"shared\":$shared_str,\"mergeable\":false,\"hugepages\":false},\"serial\":{\"mode\":\"$ser_mode\"},\"console\":{\"mode\":\"Off\"},\"landlock_enable\":$ll_str}"
 }
 
 struct VcpuThreadArg {
@@ -110,10 +195,33 @@ struct VcpuThreadArg {
     vcpu_id: u32,
     num_vcpus: u32,
     entry_gpa: u64,
+    is_restore: bool,
     mmap_size: u64,
     guest_mem: GuestMem,
     serial: std.sync.Shared<std.sync.Mutex<Serial16550>>,
     mmio: std.sync.Shared<std.sync.Mutex<MmioBus>>,
+}
+
+struct VsockPollArg {
+    vm_fd: i32,
+    guest_mem: GuestMem,
+    mmio: std.sync.Shared<std.sync.Mutex<MmioBus>>,
+}
+
+priv fn vsock_poller_loop(move arg: VsockPollArg) -> u64 needs { KvmShim } {
+    defer std.sync.Shared.release_mutex(move arg.mmio)
+    let ticks = 0u64
+    loop {
+        if KvmShim.is_shutdown() != 0u32 { break }
+        if KvmShim.is_paused() == 0u32 {
+            std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                bus.poll_vsock(arg.vm_fd, arg.guest_mem)
+            }
+            ticks += 1u64
+        }
+        KvmShim.sleep_ms(2u32)
+    }
+    ticks
 }
 
 priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim } {
@@ -128,13 +236,20 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
         return 0u64
     }
     defer KvmShim.close(vcpu_fd)
+    KvmShim.vcpu_fd_register(arg.vcpu_id, vcpu_fd)
 
     if (try KvmShim.setup_cpuid(arg.kvm_fd, vcpu_fd, arg.vcpu_id, arg.num_vcpus)) is .Err(_) {
         std.sys.Stdio.eprintln("[blood-hypervisor] vCPU ${arg.vcpu_id}: KVM_SET_CPUID2 failed")
         KvmShim.request_shutdown()
         return 0u64
     }
-    if arg.vcpu_id == 0u32 {
+    if arg.is_restore {
+        if KvmShim.snapshot_apply_vcpu_state(vcpu_fd, arg.vcpu_id) < 0i32 {
+            std.sys.Stdio.eprintln("[blood-hypervisor] vCPU ${arg.vcpu_id}: snapshot_apply_vcpu_state failed")
+            KvmShim.request_shutdown()
+            return 0u64
+        }
+    } else if arg.vcpu_id == 0u32 {
         if (try configure_pvh_vcpu(vcpu_fd, arg.entry_gpa)) is .Err(_) {
             std.sys.Stdio.eprintln("[blood-hypervisor] vCPU 0: configure_pvh_vcpu failed")
             KvmShim.request_shutdown()
@@ -214,7 +329,6 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
                 }
             }
         } else if reason == KVM_EXIT_MMIO {
-            // kvm_run.mmio: phys_addr (+32, u64), data (+40, [u8; 8]), len (+48, u32), is_write (+52, u8)
             let phys_addr = ptr_read_u64_le(kvm_run, 32u64)
             let mlen = ptr_read_u32_le(kvm_run, 48u64).to_u64()
             let is_write = ptr_read_u8(kvm_run, 52u64)
@@ -261,14 +375,59 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
     exits
 }
 
+priv fn parent_dir_of(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 0x2fu8 { // '/'
+            if i == 0u64 { return "/" }
+            return std.text.from_utf8_lossy(b.view_of()[0u64 .. i])
+        }
+    }
+    "."
+}
+
+priv fn apply_confinement(cfg: CliConfig) -> () needs { std.sys.Stdio, KvmShim } {
+    if cfg.landlock_enable {
+        let rfd = KvmShim.landlock_create()
+        if rfd >= 0i32 {
+            // Admitted hybrid vsock socket directory (needed to connect to <socket>_<port>)
+            if cfg.vsock is .Some(vs) {
+                let vdir = parent_dir_of(vs.socket_path)
+                let _ = provide { std.mem.Arena } {
+                    let cp = std.ffi.CStr.from_str(vdir) ?? c""
+                    KvmShim.landlock_add_path(rfd, cp, 1u32)
+                }
+            }
+            let i = 0u64
+            while i < cfg.landlock_rules.len() {
+                let rule = cfg.landlock_rules[i]
+                let rw = if rule.allow_write { 1u32 } else { 0u32 }
+                let _ = provide { std.mem.Arena } {
+                    let cp = std.ffi.CStr.from_str(rule.path) ?? c""
+                    KvmShim.landlock_add_path(rfd, cp, rw)
+                }
+                i += 1u64
+            }
+            if KvmShim.landlock_restrict(rfd) == 0i32 {
+                std.sys.Stdio.eprintln("[blood-hypervisor] Landlock enforced (${cfg.landlock_rules.len()} rule(s))")
+            } else {
+                std.sys.Stdio.eprintln("[blood-hypervisor] Landlock restrict failed")
+            }
+        }
+    }
+    if cfg.seccomp_enable {
+        if KvmShim.seccomp_install() == 0i32 {
+            std.sys.Stdio.eprintln("[blood-hypervisor] Seccomp-BPF filter enforced")
+        } else {
+            std.sys.Stdio.eprintln("[blood-hypervisor] Seccomp-BPF install failed")
+        }
+    }
+}
+
 priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.Unsafe, KvmShim } fails { std.os.Errno, std.sys.IoError, BootError, MemError } {
     assert_kvm_abi_sizes()
-
-    let kernel_bytes = std.sys.Fs.read(cfg.kernel)?
-    let initrd_vec: Vec<u8> = match cfg.initramfs {
-        .Some(p) => std.sys.Fs.read(p)?,
-        .None => Vec.new(),
-    }
 
     let kvm_fd = KvmShim.open_rw(c"/dev/kvm")?
     defer KvmShim.close(kvm_fd)
@@ -281,8 +440,17 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
 
     let _ = KvmShim.init_vm_x86(vm_fd)?
 
+    // Allocate guest RAM (memfd MAP_SHARED when shared=on, anonymous otherwise)
     let mem_size = cfg.memory_mib * 1024u64 * 1024u64
-    let .Some(ram_ptr) = KvmShim.mmap_anon(mem_size) else {
+    let memfd = -1i32
+    let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.shared_memory {
+        memfd = KvmShim.create_guest_memfd(mem_size)?
+        KvmShim.mmap_fd(memfd, mem_size)
+    } else {
+        KvmShim.mmap_anon(mem_size)
+    }
+    let .Some(ram_ptr) = ram_ptr_opt else {
+        if memfd >= 0i32 { let _ = KvmShim.close(memfd) }
         fail BootError.OutOfMemory
     }
     defer KvmShim.munmap(ram_ptr, mem_size)
@@ -310,18 +478,80 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         let rng = VirtioRng.open(rsrc, irq)?
         mmio_bus.rng = .Some(move rng)
     }
+    let has_vsock = false
+    if cfg.vsock is .Some(vs_spec) {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        let vs = VirtioVsock.open(vs_spec, irq)?
+        mmio_bus.vsock = .Some(move vs)
+        has_vsock = true
+    }
+    let f_idx = 0u64
+    while f_idx < cfg.fs_devs.len() {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        let fs = VirtioFs.open(cfg.fs_devs[f_idx], irq, memfd, ram_ptr.raw(), mem_size)?
+        mmio_bus.fs_devs.push(move fs)
+        f_idx += 1u64
+    }
 
-    let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"
+    // Bind optional API socket BEFORE Landlock/seccomp confinement
+    let api_listen_fd = -1i32
+    if cfg.api_socket is .Some(ap) {
+        api_listen_fd = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(ap) ?? c""
+            KvmShim.unix_listen(cp)?
+        }
+    }
+
     let guest_mem = GuestMem { base: ram_ptr, size: mem_size }
-    write_acpi_tables(guest_mem, cfg.vcpus, mmio_bus.total_slots().to_u32())?
-    let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), full_cmdline)?
+    let entry_gpa = 0u64
+    let is_restore = false
+    let num_vcpus = cfg.vcpus
 
-    std.sys.Stdio.eprintln(
-        "[blood-hypervisor] Booting: vcpus=${cfg.vcpus} ram=${cfg.memory_mib}MiB disks=${mmio_bus.disks.len()} mmio_slots=${mmio_bus.total_slots()}"
-    )
+    if cfg.restore_dir is .Some(rdir) {
+        is_restore = true
+        let state_path = "$rdir/state.bin"
+        let mem_path = "$rdir/memory-ranges"
+        let loaded_vcpus = provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(state_path) ?? c""
+            KvmShim.snapshot_load_state_file(cs)
+        }
+        if loaded_vcpus <= 0i32 {
+            fail BootError.InvalidElf
+        }
+        num_vcpus = loaded_vcpus.to_u32()
+        let mem_ok = provide { std.mem.Arena } {
+            let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+            KvmShim.snapshot_load_memory(cm, ram_ptr, mem_size)
+        }
+        if mem_ok < 0i32 {
+            fail BootError.OutOfMemory
+        }
+        if KvmShim.snapshot_apply_vm_state(vm_fd) < 0i32 {
+            fail BootError.InvalidElf
+        }
+        std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
+    } else {
+        let .Some(kpath) = cfg.kernel else { fail BootError.InvalidElf }
+        let kernel_bytes = std.sys.Fs.read(kpath)?
+        let initrd_vec: Vec<u8> = match cfg.initramfs {
+            .Some(p) => std.sys.Fs.read(p)?,
+            .None => Vec.new(),
+        }
+        let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"
+        write_acpi_tables(guest_mem, num_vcpus, mmio_bus.total_slots().to_u32())?
+        let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), full_cmdline)?
+        entry_gpa = loaded.entry_gpa
+        std.sys.Stdio.eprintln(
+            "[blood-hypervisor] Booting: vcpus=$num_vcpus ram=${cfg.memory_mib}MiB shared=${cfg.shared_memory} disks=${mmio_bus.disks.len()} vsock=$has_vsock mmio_slots=${mmio_bus.total_slots()}"
+        )
+    }
+
+    // Apply Landlock + Seccomp-BPF after all boot resources and sockets are opened
+    apply_confinement(cfg)
 
     let mmap_size = KvmShim.ioctl_val(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0u64)?.to_u64()
-    KvmShim.vcpu_signals_init(cfg.vcpus)
+    KvmShim.vcpu_signals_init(num_vcpus)
+    KvmShim.vcpu_fd_clear_all()
 
     let serial_shared = std.sync.Shared.new_mutex(Serial16550.new(cfg.serial_enabled))
     defer std.sync.Shared.release_mutex(move serial_shared)
@@ -331,14 +561,46 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let t0 = std.perf.now_ns()
     let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear()
 
+    // Optional HTTP/1.1 Unix API server thread
+    if api_listen_fd >= 0i32 {
+        let aarg = ApiThreadArg {
+            listen_fd: api_listen_fd,
+            vm_fd,
+            memfd,
+            vcpus: num_vcpus,
+            guest_mem,
+            config_json: build_config_json(cfg),
+        }
+        if std.sys.Thread.spawn(move aarg, { move a => api_server_loop(move a) }) is .Ok(th) {
+            threads.push_linear(move th)
+        }
+    }
+
+    // Optional hybrid vsock poller thread
+    if has_vsock {
+        let varg = VsockPollArg {
+            vm_fd,
+            guest_mem,
+            mmio: mmio_shared.share(),
+        }
+        match std.sys.Thread.spawn(move varg, { move a => vsock_poller_loop(move a) }) {
+            .Ok(th) => threads.push_linear(move th),
+            .Err(std.sys.Thread.SpawnError { arg, .. }) => {
+                std.sync.Shared.release_mutex(move arg.mmio)
+            }
+        }
+    }
+
+    // Spawn vCPU threads
     let id = 0u32
-    while id < cfg.vcpus {
+    while id < num_vcpus {
         let targ = VcpuThreadArg {
             kvm_fd,
             vm_fd,
             vcpu_id: id,
-            num_vcpus: cfg.vcpus,
-            entry_gpa: loaded.entry_gpa,
+            num_vcpus,
+            entry_gpa,
+            is_restore,
             mmap_size,
             guest_mem,
             serial: serial_shared.share(),
@@ -362,14 +624,15 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         let ex = std.sys.Thread.join(move th)
         total_exits += ex
     }
+    if memfd >= 0i32 { let _ = KvmShim.close(memfd) }
     let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
-    std.sys.Stdio.eprintln("[blood-hypervisor] Clean shutdown: vcpus=${cfg.vcpus} total_exits=$total_exits elapsed=${elapsed_ms}ms")
+    std.sys.Stdio.eprintln("[blood-hypervisor] Clean shutdown: vcpus=$num_vcpus total_work=$total_exits elapsed=${elapsed_ms}ms")
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
     let args = std.os.args()
     let .Some(cfg) = parse_args(args.view_of()) else {
-        std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--cpus boot=N,max=N] [--memory size=NM] [--disk path=...,readonly=off,serial=...] [--rng src=/dev/urandom] [--serial tty|null]")
+        std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--cpus boot=N,max=N] [--memory size=NM,shared=on|off] [--disk ...] [--vsock cid=N,socket=...] [--fs tag=...,socket=...] [--rng src=/dev/urandom] [--api-socket path=...] [--restore source_url=file://...] [--seccomp true] [--landlock] [--landlock-rules path=...,access=rw]")
         return 2u8
     }
     provide { std.Unsafe } {

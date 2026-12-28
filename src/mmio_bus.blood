@@ -3,17 +3,24 @@ namespace blood_hypervisor
 pub struct MmioBus {
     pub disks: Vec<VirtioBlk>,
     pub rng: Option<VirtioRng>,
+    pub vsock: Option<VirtioVsock>,
+    pub fs_devs: Vec<VirtioFs>,
 }
 
 pub fn MmioBus.new() -> MmioBus {
     MmioBus {
         disks: Vec.new(),
         rng: .None,
+        vsock: .None,
+        fs_devs: Vec.new(),
     }
 }
 
 pub fn MmioBus.total_slots(bus: MmioBus) -> u64 {
-    bus.disks.len() + (if bus.rng is .Some(_) { 1u64 } else { 0u64 })
+    bus.disks.len()
+        + (if bus.rng is .Some(_) { 1u64 } else { 0u64 })
+        + (if bus.vsock is .Some(_) { 1u64 } else { 0u64 })
+        + bus.fs_devs.len()
 }
 
 priv fn u64_to_hex(val: u64) -> str {
@@ -22,7 +29,7 @@ priv fn u64_to_hex(val: u64) -> str {
     let buf: Vec<u8> = Vec.new()
     let v = val
     while v > 0u64 {
-        let nibble = (v & 0xfu64)
+        let nibble = v & 0xfu64
         buf.push(digits.byte(nibble))
         v = v >> 4u64
     }
@@ -53,13 +60,24 @@ pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> {
     let rel = gpa - VIRTIO_MMIO_BASE_GPA
     let slot = rel / VIRTIO_MMIO_STRIDE
     let off = rel % VIRTIO_MMIO_STRIDE
+
+    let cur = 0u64
     if slot < bus.disks.len() {
         return .Some(bus.disks[slot].mmio_read(off, len))
     }
-    if slot == bus.disks.len() {
-        if bus.rng is .Some(rng) {
-            return .Some(rng.mmio_read(off))
-        }
+    cur += bus.disks.len()
+
+    if bus.rng is .Some(rng) {
+        if slot == cur { return .Some(rng.mmio_read(off)) }
+        cur += 1u64
+    }
+    if bus.vsock is .Some(vs) {
+        if slot == cur { return .Some(vs.mmio_read(off, len)) }
+        cur += 1u64
+    }
+    let fs_idx = slot - cur
+    if slot >= cur && fs_idx < bus.fs_devs.len() {
+        return .Some(bus.fs_devs[fs_idx].mmio_read(off, len))
     }
     .None
 }
@@ -69,17 +87,48 @@ pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u6
     let rel = gpa - VIRTIO_MMIO_BASE_GPA
     let slot = rel / VIRTIO_MMIO_STRIDE
     let off = rel % VIRTIO_MMIO_STRIDE
+
+    let cur = 0u64
     if slot < bus.disks.len() {
         bus.disks[slot].mmio_write(vm_fd, mem, off, val)
         return true
     }
-    if slot == bus.disks.len() {
-        if bus.rng is .Some(rng) {
+    cur += bus.disks.len()
+
+    if bus.rng is .Some(rng) {
+        if slot == cur {
             let r = rng
             r.mmio_write(vm_fd, mem, off, val)
             bus.rng = .Some(r)
             return true
         }
+        cur += 1u64
+    }
+    if bus.vsock is .Some(_) {
+        if slot == cur {
+            let opt_vs = std.mem.take(mut bus.vsock)
+            if opt_vs is .Some(vs) {
+                let v = move vs
+                v.mmio_write(vm_fd, mem, off, val)
+                bus.vsock = .Some(move v)
+            }
+            return true
+        }
+        cur += 1u64
+    }
+    let fs_idx = slot - cur
+    if slot >= cur && fs_idx < bus.fs_devs.len() {
+        bus.fs_devs[fs_idx].mmio_write(off, val)
+        return true
     }
     false
+}
+
+pub fn MmioBus.poll_vsock(mut bus: MmioBus, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let opt_vs = std.mem.take(mut bus.vsock)
+    if opt_vs is .Some(vs) {
+        let v = move vs
+        v.poll_host(vm_fd, mem)
+        bus.vsock = .Some(move v)
+    }
 }

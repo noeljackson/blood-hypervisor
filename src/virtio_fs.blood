@@ -1,0 +1,107 @@
+namespace blood_hypervisor
+
+// Minimal vhost-user-fs client (--fs tag=...,socket=...)
+// Connects to an external virtiofsd Unix socket and negotiates SET_OWNER + SET_MEM_TABLE (memfd via SCM_RIGHTS).
+
+const VHOST_USER_SET_OWNER: u32     = 3u32
+const VHOST_USER_SET_MEM_TABLE: u32 = 5u32
+const VHOST_USER_VERSION_FLAG: u32  = 1u32
+
+pub struct FsSpec {
+    pub tag: str,
+    pub socket_path: str,
+}
+
+pub struct VirtioFs {
+    pub mmio: VirtioMmioState,
+    pub q_hiprio: VirtQueue,
+    pub q_req: VirtQueue,
+    pub tag: str,
+    pub socket_path: str,
+    pub sock_fd: i32,
+}
+
+priv fn vhost_write_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn vhost_write_u64(mut buf: Vec<u8>, v: u64) {
+    vhost_write_u32(mut buf, (v & 0xffffffffu64).to_u32())
+    vhost_write_u32(mut buf, ((v >> 32u64) & 0xffffffffu64).to_u32())
+}
+
+pub fn VirtioFs.open(spec: FsSpec, irq: u32, memfd: i32, ram_base: u64, ram_size: u64) -> VirtioFs needs { KvmShim } fails { std.os.Errno } {
+    let sock_fd = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(spec.socket_path) ?? c""
+        KvmShim.unix_connect_nb(cpath)?
+    }
+    // 1. Send VHOST_USER_SET_OWNER (12-byte header, size=0)
+    let hdr: Vec<u8> = Vec.new()
+    vhost_write_u32(mut hdr, VHOST_USER_SET_OWNER)
+    vhost_write_u32(mut hdr, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut hdr, 0u32)
+    let _ = KvmShim.unix_send_with_fd(sock_fd, hdr.view_of(), hdr.len(), -1i32)
+
+    // 2. Send VHOST_USER_SET_MEM_TABLE with guest memfd via SCM_RIGHTS (if memfd >= 0)
+    if memfd >= 0i32 {
+        let msg: Vec<u8> = Vec.new()
+        vhost_write_u32(mut msg, VHOST_USER_SET_MEM_TABLE)
+        vhost_write_u32(mut msg, VHOST_USER_VERSION_FLAG)
+        vhost_write_u32(mut msg, 40u32) // nregions(4) + pad(4) + 1 region(32)
+        vhost_write_u32(mut msg, 1u32)  // nregions = 1
+        vhost_write_u32(mut msg, 0u32)  // padding
+        vhost_write_u64(mut msg, 0u64)  // guest_phys_addr
+        vhost_write_u64(mut msg, ram_size)
+        vhost_write_u64(mut msg, ram_base)
+        vhost_write_u64(mut msg, 0u64)  // mmap_offset
+        let _ = KvmShim.unix_send_with_fd(sock_fd, msg.view_of(), msg.len(), memfd)
+    }
+
+    VirtioFs {
+        mmio: VirtioMmioState.new(VIRTIO_ID_FS, irq, 0u64),
+        q_hiprio: VirtQueue.new(128u16),
+        q_req: VirtQueue.new(128u16),
+        tag: spec.tag.clone(),
+        socket_path: spec.socket_path.clone(),
+        sock_fd,
+    }
+}
+
+pub fn VirtioFs.read_config(fs: VirtioFs, off: u64, len: u64) -> u64 {
+    // 0..35: UTF-8 tag (NUL-padded); 36..39: num_request_queues = 1
+    let tbytes = std.bytes.of_str(fs.tag)
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let b: u64 = if pos < 36u64 {
+            if pos < tbytes.len() { tbytes[pos].to_u64() } else { 0u64 }
+        } else if pos == 36u64 {
+            1u64
+        } else {
+            0u64
+        }
+        val = val | (b << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioFs.mmio_read(fs: VirtioFs, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return fs.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [fs.q_hiprio, fs.q_req]
+    fs.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioFs.mmio_write(mut fs: VirtioFs, off: u64, val: u32) {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [fs.q_hiprio, fs.q_req]
+    let _ = fs.mmio.write_reg(off, val, mut qs)
+    fs.q_hiprio = qs[0u64]
+    fs.q_req = qs[1u64]
+}
