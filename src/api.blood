@@ -7,6 +7,7 @@ pub struct ApiThreadArg {
     pub vcpus: u32,
     pub guest_mem: GuestMem,
     pub config_json: str,
+    pub mmio: std.sync.Shared<std.sync.Mutex<MmioBus>>,
 }
 
 priv fn send_http(cfd: i32, status_line: str, body: str) needs { KvmShim } {
@@ -124,6 +125,9 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
             send_http(cfd, "500 Internal Server Error", "[\"Failed to write config.json: Permission denied\"]")
             return
         }
+        std.sync.Shared.with_mutex(arg.mmio) { bus =>
+            bus.save_to_snapshot()
+        }
         let st_ok = provide { std.mem.Arena } {
             let cs = std.ffi.CStr.from_str(state_path) ?? c""
             KvmShim.snapshot_save_state(arg.vm_fd, arg.vcpus, cs)
@@ -173,6 +177,7 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
 
 pub fn api_server_loop(move arg: ApiThreadArg) -> u64 needs { std.sys.Fs, KvmShim } {
     defer KvmShim.close(arg.listen_fd)
+    defer std.sync.Shared.release_mutex(move arg.mmio)
     let handled = 0u64
     loop {
         if KvmShim.is_shutdown() != 0u32 { break }

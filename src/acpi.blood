@@ -104,28 +104,71 @@ priv fn emit_virtio_mmio_aml(
     p
 }
 
+priv fn emit_com1_aml(mem: GuestMem, pos: u64) -> u64 needs { std.Unsafe, KvmShim } fails { MemError } {
+    let p = pos
+    // Device (COM1) — 2B ExtOp + 1B PkgLen(50) + 4B Name + 45B Body = 52 bytes
+    mem.write_u8(p, 0x5bu8)?; p += 1u64
+    mem.write_u8(p, 0x82u8)?; p += 1u64
+    mem.write_u8(p, 50u8)?;   p += 1u64
+    write_ascii(mem, p, "COM1")?; p += 4u64
+
+    // Name (_HID, EISAID("PNP0501")) = 0x0105d041 — 10 bytes
+    mem.write_u8(p, 0x08u8)?; p += 1u64
+    write_ascii(mem, p, "_HID")?; p += 4u64
+    mem.write_u8(p, 0x0cu8)?; p += 1u64 // DWordPrefix
+    mem.write_u32_le(p, 0x0105d041u32)?; p += 4u64
+
+    // Name (_UID, 0) — 7 bytes
+    mem.write_u8(p, 0x08u8)?; p += 1u64
+    write_ascii(mem, p, "_UID")?; p += 4u64
+    mem.write_u8(p, 0x0au8)?; p += 1u64
+    mem.write_u8(p, 0x00u8)?; p += 1u64
+
+    // Name (_CRS, Buffer(19) { IO(0x3f8, 8), Interrupt(4), EndTag }) — 28 bytes
+    mem.write_u8(p, 0x08u8)?; p += 1u64
+    write_ascii(mem, p, "_CRS")?; p += 4u64
+    mem.write_u8(p, 0x11u8)?; p += 1u64 // BufferOp
+    mem.write_u8(p, 22u8)?;   p += 1u64 // PkgLength = 1 + 2 + 19 = 22
+    mem.write_u8(p, 0x0au8)?; p += 1u64
+    mem.write_u8(p, 19u8)?;   p += 1u64
+
+    // I/O Port Descriptor (8 bytes): Decode16, 0x3f8..0x3f8, align=1, len=8
+    mem.write_u8(p, 0x47u8)?; p += 1u64
+    mem.write_u8(p, 0x01u8)?; p += 1u64
+    mem.write_u16_le(p, 0x03f8u16)?; p += 2u64
+    mem.write_u16_le(p, 0x03f8u16)?; p += 2u64
+    mem.write_u8(p, 0x01u8)?; p += 1u64
+    mem.write_u8(p, 0x08u8)?; p += 1u64
+
+    // Extended Interrupt Descriptor (9 bytes): IRQ 4
+    mem.write_u8(p, 0x89u8)?; p += 1u64
+    mem.write_u16_le(p, 6u16)?; p += 2u64
+    mem.write_u8(p, 0x03u8)?; p += 1u64
+    mem.write_u8(p, 0x01u8)?; p += 1u64
+    mem.write_u32_le(p, COM1_IRQ)?; p += 4u64
+
+    // End Tag (2 bytes)
+    mem.write_u8(p, 0x79u8)?; p += 1u64
+    mem.write_u8(p, 0x00u8)?; p += 1u64
+    p
+}
+
 pub fn write_acpi_tables(mem: GuestMem, num_vcpus: u32, num_mmio_devs: u32) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
-    // 1. DSDT at ACPI_DSDT_GPA with Scope(_SB_) containing one LNRO0005 Device per Virtio-MMIO slot
-    let dsdt_aml_len: u32 = if num_mmio_devs > 0u32 {
-        // ScopeOp (1) + 2-byte PkgLen (2) + "_SB_" (4) + num_mmio_devs * 61
-        7u32 + num_mmio_devs * 61u32
-    } else {
-        0u32
-    }
+    // 1. DSDT at ACPI_DSDT_GPA with Scope(_SB_) containing COM1 (52B) + Virtio-MMIO devices (61B each)
+    let dsdt_aml_len = 7u32 + 52u32 + num_mmio_devs * 61u32
     let dsdt_len = 36u32 + dsdt_aml_len
     write_sdt_header(mem, ACPI_DSDT_GPA, "DSDT", dsdt_len, 2u8)?
-    if num_mmio_devs > 0u32 {
-        let p = ACPI_DSDT_GPA + 36u64
-        let pkg_len = 2u32 + 4u32 + num_mmio_devs * 61u32
-        mem.write_u8(p, 0x10u8)?; p += 1u64 // ScopeOp
-        mem.write_u8(p, (0x40u32 | (pkg_len & 0x0fu32)).to_u8())?; p += 1u64
-        mem.write_u8(p, ((pkg_len >> 4u32) & 0xffu32).to_u8())?; p += 1u64
-        write_ascii(mem, p, "_SB_")?; p += 4u64
-        let s = 0u32
-        while s < num_mmio_devs {
-            p = emit_virtio_mmio_aml(mem, p, s)?
-            s += 1u32
-        }
+    let p = ACPI_DSDT_GPA + 36u64
+    let pkg_len = 2u32 + 4u32 + 52u32 + num_mmio_devs * 61u32
+    mem.write_u8(p, 0x10u8)?; p += 1u64 // ScopeOp
+    mem.write_u8(p, (0x40u32 | (pkg_len & 0x0fu32)).to_u8())?; p += 1u64
+    mem.write_u8(p, ((pkg_len >> 4u32) & 0xffu32).to_u8())?; p += 1u64
+    write_ascii(mem, p, "_SB_")?; p += 4u64
+    p = emit_com1_aml(mem, p)?
+    let s = 0u32
+    while s < num_mmio_devs {
+        p = emit_virtio_mmio_aml(mem, p, s)?
+        s += 1u32
     }
     mem.write_u8(ACPI_DSDT_GPA + 9u64, acpi_checksum(mem, ACPI_DSDT_GPA, dsdt_len.to_u64()))?
 

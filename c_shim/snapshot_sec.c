@@ -18,6 +18,31 @@
 #include <unistd.h>
 
 #define BHV_MAX_SNAP_VCPUS 32
+#define BHV_MAX_SNAP_SLOTS 16
+#define BHV_MAX_SNAP_QUEUES 3
+
+typedef struct {
+    uint16_t size;
+    uint16_t next_avail;
+    uint16_t next_used;
+    uint16_t ready;
+    uint64_t desc_gpa;
+    uint64_t avail_gpa;
+    uint64_t used_gpa;
+} bhv_vq_blob_t;
+
+typedef struct {
+    uint32_t valid;
+    uint32_t device_id;
+    uint32_t device_features_sel;
+    uint32_t driver_features_sel;
+    uint64_t driver_features;
+    uint32_t queue_sel;
+    uint32_t interrupt_status;
+    uint32_t status;
+    uint32_t config_gen;
+    bhv_vq_blob_t queues[BHV_MAX_SNAP_QUEUES];
+} bhv_virtio_slot_blob_t;
 
 typedef struct {
     struct kvm_regs regs;
@@ -37,11 +62,51 @@ typedef struct {
     struct kvm_irqchip ioapic;
     struct kvm_pit_state2 pit;
     bhv_vcpu_blob_t vcpus[BHV_MAX_SNAP_VCPUS];
+    bhv_virtio_slot_blob_t virtio_slots[BHV_MAX_SNAP_SLOTS];
 } bhv_vm_state_blob_t;
 
-#define BHV_STATE_MAGIC 0x42485653U // "BHVS"
+#define BHV_STATE_MAGIC 0x42485632U // "BHV2"
 
 static int32_t g_vcpu_fds[BHV_MAX_SNAP_VCPUS];
+static bhv_virtio_slot_blob_t g_pending_slots[BHV_MAX_SNAP_SLOTS];
+
+void bhv_snap_slots_clear(void) {
+    memset(g_pending_slots, 0, sizeof(g_pending_slots));
+}
+
+void bhv_snap_slot_set_mmio(
+    uint32_t slot, uint32_t device_id,
+    uint32_t df_sel, uint32_t drf_sel, uint64_t dr_feats,
+    uint32_t q_sel, uint32_t irq_st, uint32_t st, uint32_t cfg_gen
+) {
+    if (slot >= BHV_MAX_SNAP_SLOTS) return;
+    bhv_virtio_slot_blob_t *s = &g_pending_slots[slot];
+    s->valid = 1;
+    s->device_id = device_id;
+    s->device_features_sel = df_sel;
+    s->driver_features_sel = drf_sel;
+    s->driver_features = dr_feats;
+    s->queue_sel = q_sel;
+    s->interrupt_status = irq_st;
+    s->status = st;
+    s->config_gen = cfg_gen;
+}
+
+void bhv_snap_slot_set_vq(
+    uint32_t slot, uint32_t qidx,
+    uint16_t size, uint16_t next_avail, uint16_t next_used, uint16_t ready,
+    uint64_t desc_gpa, uint64_t avail_gpa, uint64_t used_gpa
+) {
+    if (slot >= BHV_MAX_SNAP_SLOTS || qidx >= BHV_MAX_SNAP_QUEUES) return;
+    bhv_vq_blob_t *q = &g_pending_slots[slot].queues[qidx];
+    q->size = size;
+    q->next_avail = next_avail;
+    q->next_used = next_used;
+    q->ready = ready;
+    q->desc_gpa = desc_gpa;
+    q->avail_gpa = avail_gpa;
+    q->used_gpa = used_gpa;
+}
 
 void bhv_vcpu_fd_clear_all(void) {
     for (int i = 0; i < BHV_MAX_SNAP_VCPUS; i++) g_vcpu_fds[i] = -1;
@@ -79,6 +144,7 @@ int32_t bhv_snapshot_save_state(int32_t vm_fd, uint32_t num_vcpus, const char *p
         if (ioctl(fd, KVM_GET_VCPU_EVENTS, &blob->vcpus[i].events) < 0) goto fail;
         blob->vcpus[i].valid = 1;
     }
+    memcpy(blob->virtio_slots, g_pending_slots, sizeof(g_pending_slots));
 
     int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out < 0) goto fail;
@@ -161,6 +227,41 @@ int32_t bhv_snapshot_apply_vcpu_state(int32_t vcpu_fd, uint32_t vcpu_id) {
     if (ioctl(vcpu_fd, KVM_SET_LAPIC, &vb->lapic) < 0) return -1;
     if (ioctl(vcpu_fd, KVM_SET_VCPU_EVENTS, &vb->events) < 0) return -1;
     return 0;
+}
+
+uint32_t bhv_snap_slot_get_mmio(uint32_t slot, uint32_t field_idx) {
+    if (!g_loaded_state || slot >= BHV_MAX_SNAP_SLOTS) return 0;
+    const bhv_virtio_slot_blob_t *s = &g_loaded_state->virtio_slots[slot];
+    if (!s->valid) return 0;
+    switch (field_idx) {
+        case 0: return s->valid;
+        case 1: return s->device_features_sel;
+        case 2: return s->driver_features_sel;
+        case 3: return (uint32_t)(s->driver_features & 0xffffffffULL);
+        case 4: return (uint32_t)(s->driver_features >> 32);
+        case 5: return s->queue_sel;
+        case 6: return s->interrupt_status;
+        case 7: return s->status;
+        case 8: return s->config_gen;
+        default: return 0;
+    }
+}
+
+uint64_t bhv_snap_slot_get_vq(uint32_t slot, uint32_t qidx, uint32_t field_idx) {
+    if (!g_loaded_state || slot >= BHV_MAX_SNAP_SLOTS || qidx >= BHV_MAX_SNAP_QUEUES) return 0;
+    const bhv_virtio_slot_blob_t *s = &g_loaded_state->virtio_slots[slot];
+    if (!s->valid) return 0;
+    const bhv_vq_blob_t *q = &s->queues[qidx];
+    switch (field_idx) {
+        case 0: return q->size;
+        case 1: return q->next_avail;
+        case 2: return q->next_used;
+        case 3: return q->ready;
+        case 4: return q->desc_gpa;
+        case 5: return q->avail_gpa;
+        case 6: return q->used_gpa;
+        default: return 0;
+    }
 }
 
 // Sparse memory dump using SEEK_DATA/SEEK_HOLE on memfd (or non-zero 4KiB page scan)

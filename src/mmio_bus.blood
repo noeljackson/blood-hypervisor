@@ -132,3 +132,115 @@ pub fn MmioBus.poll_vsock(mut bus: MmioBus, vm_fd: i32, mem: GuestMem) needs { K
         bus.vsock = .Some(move v)
     }
 }
+
+priv fn save_mmio_and_vq(slot: u32, st: VirtioMmioState, q0: Option<VirtQueue>, q1: Option<VirtQueue>, q2: Option<VirtQueue>) needs { KvmShim } {
+    KvmShim.snap_slot_set_mmio(
+        slot, st.device_id, st.device_features_sel, st.driver_features_sel,
+        st.driver_features, st.queue_sel, st.interrupt_status, st.status, st.config_gen
+    )
+    if q0 is .Some(q) {
+        KvmShim.snap_slot_set_vq(slot, 0u32, q.size, q.next_avail, q.next_used, if q.ready { 1u16 } else { 0u16 }, q.desc_gpa, q.avail_gpa, q.used_gpa)
+    }
+    if q1 is .Some(q) {
+        KvmShim.snap_slot_set_vq(slot, 1u32, q.size, q.next_avail, q.next_used, if q.ready { 1u16 } else { 0u16 }, q.desc_gpa, q.avail_gpa, q.used_gpa)
+    }
+    if q2 is .Some(q) {
+        KvmShim.snap_slot_set_vq(slot, 2u32, q.size, q.next_avail, q.next_used, if q.ready { 1u16 } else { 0u16 }, q.desc_gpa, q.avail_gpa, q.used_gpa)
+    }
+}
+
+priv fn load_mmio_state(slot: u32, mut st: VirtioMmioState) -> VirtioMmioState needs { KvmShim } {
+    if KvmShim.snap_slot_get_mmio(slot, 0u32) == 0u32 { return st }
+    st.device_features_sel = KvmShim.snap_slot_get_mmio(slot, 1u32)
+    st.driver_features_sel = KvmShim.snap_slot_get_mmio(slot, 2u32)
+    let lo = KvmShim.snap_slot_get_mmio(slot, 3u32).to_u64()
+    let hi = KvmShim.snap_slot_get_mmio(slot, 4u32).to_u64()
+    st.driver_features = lo | (hi << 32u64)
+    st.queue_sel = KvmShim.snap_slot_get_mmio(slot, 5u32)
+    st.interrupt_status = KvmShim.snap_slot_get_mmio(slot, 6u32)
+    st.status = KvmShim.snap_slot_get_mmio(slot, 7u32)
+    st.config_gen = KvmShim.snap_slot_get_mmio(slot, 8u32)
+    st
+}
+
+priv fn load_vq_state(slot: u32, qidx: u32, mut q: VirtQueue) -> VirtQueue needs { KvmShim } {
+    if KvmShim.snap_slot_get_mmio(slot, 0u32) == 0u32 { return q }
+    q.size = KvmShim.snap_slot_get_vq(slot, qidx, 0u32).to_u16()
+    q.next_avail = KvmShim.snap_slot_get_vq(slot, qidx, 1u32).to_u16()
+    q.next_used = KvmShim.snap_slot_get_vq(slot, qidx, 2u32).to_u16()
+    q.ready = KvmShim.snap_slot_get_vq(slot, qidx, 3u32) != 0u64
+    q.desc_gpa = KvmShim.snap_slot_get_vq(slot, qidx, 4u32)
+    q.avail_gpa = KvmShim.snap_slot_get_vq(slot, qidx, 5u32)
+    q.used_gpa = KvmShim.snap_slot_get_vq(slot, qidx, 6u32)
+    q
+}
+
+pub fn MmioBus.save_to_snapshot(bus: MmioBus) needs { KvmShim } {
+    KvmShim.snap_slots_clear()
+    let slot = 0u32
+    let i = 0u64
+    while i < bus.disks.len() {
+        let d = bus.disks[i]
+        save_mmio_and_vq(slot, d.mmio, .Some(d.queue), .None, .None)
+        slot += 1u32
+        i += 1u64
+    }
+    if bus.rng is .Some(r) {
+        save_mmio_and_vq(slot, r.mmio, .Some(r.queue), .None, .None)
+        slot += 1u32
+    }
+    if bus.vsock is .Some(vs) {
+        save_mmio_and_vq(slot, vs.mmio, .Some(vs.q_rx), .Some(vs.q_tx), .Some(vs.q_ev))
+        slot += 1u32
+    }
+    let j = 0u64
+    while j < bus.fs_devs.len() {
+        let f = bus.fs_devs[j]
+        save_mmio_and_vq(slot, f.mmio, .Some(f.q_hiprio), .Some(f.q_req), .None)
+        slot += 1u32
+        j += 1u64
+    }
+}
+
+pub fn MmioBus.restore_from_snapshot(mut bus: MmioBus) needs { KvmShim } {
+    let slot = 0u32
+    let i = 0u64
+    while i < bus.disks.len() {
+        let m = bus.disks[i].mmio
+        let q = bus.disks[i].queue
+        bus.disks[i].mmio = load_mmio_state(slot, mut m)
+        bus.disks[i].queue = load_vq_state(slot, 0u32, mut q)
+        slot += 1u32
+        i += 1u64
+    }
+    if bus.rng is .Some(r) {
+        let rng = r
+        rng.mmio = load_mmio_state(slot, mut rng.mmio)
+        rng.queue = load_vq_state(slot, 0u32, mut rng.queue)
+        bus.rng = .Some(rng)
+        slot += 1u32
+    }
+    if bus.vsock is .Some(_) {
+        let opt_vs = std.mem.take(mut bus.vsock)
+        if opt_vs is .Some(vs) {
+            let v = move vs
+            v.mmio = load_mmio_state(slot, mut v.mmio)
+            v.q_rx = load_vq_state(slot, 0u32, mut v.q_rx)
+            v.q_tx = load_vq_state(slot, 1u32, mut v.q_tx)
+            v.q_ev = load_vq_state(slot, 2u32, mut v.q_ev)
+            bus.vsock = .Some(move v)
+        }
+        slot += 1u32
+    }
+    let j = 0u64
+    while j < bus.fs_devs.len() {
+        let fm = bus.fs_devs[j].mmio
+        let fq0 = bus.fs_devs[j].q_hiprio
+        let fq1 = bus.fs_devs[j].q_req
+        bus.fs_devs[j].mmio = load_mmio_state(slot, mut fm)
+        bus.fs_devs[j].q_hiprio = load_vq_state(slot, 0u32, mut fq0)
+        bus.fs_devs[j].q_req = load_vq_state(slot, 1u32, mut fq1)
+        slot += 1u32
+        j += 1u64
+    }
+}

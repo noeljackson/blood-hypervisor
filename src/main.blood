@@ -13,6 +13,7 @@ struct CliConfig {
     memory_mib: u64,
     shared_memory: bool,
     serial_enabled: bool,
+    serial_file: Option<str>,
     disks: Vec<DiskSpec>,
     rng_src: Option<str>,
     vsock: Option<VsockSpec>,
@@ -83,6 +84,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let memory_mib = 256u64
     let shared_memory = false
     let serial_enabled = true
+    let serial_file: Option<str> = .None
     let disks: Vec<DiskSpec> = Vec.new()
     let rng_src: Option<str> = .None
     let vsock: Option<VsockSpec> = .None
@@ -148,7 +150,15 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
             restore_dir = .Some(dir)
             i += 2u64
         } else if flag == "--serial" && i + 1u64 < args.len() {
-            serial_enabled = args[i + 1u64] != "null"
+            let sval = args[i + 1u64]
+            if sval == "null" || sval == "off" {
+                serial_enabled = false
+            } else if sval.starts_with("file=") {
+                serial_enabled = true
+                serial_file = .Some(sval[5u64 .. sval.len()].clone())
+            } else {
+                serial_enabled = true
+            }
             i += 2u64
         } else if flag == "--console" && i + 1u64 < args.len() {
             i += 2u64
@@ -176,7 +186,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     }
     .Some(CliConfig {
         kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
-        serial_enabled, disks, rng_src, vsock, fs_devs, api_socket,
+        serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, api_socket,
         restore_dir, seccomp_enable, landlock_enable, landlock_rules,
     })
 }
@@ -185,8 +195,52 @@ priv fn build_config_json(cfg: CliConfig) -> str {
     let mem_bytes = cfg.memory_mib * 1024u64 * 1024u64
     let shared_str = if cfg.shared_memory { "true" } else { "false" }
     let ll_str = if cfg.landlock_enable { "true" } else { "false" }
-    let ser_mode = if cfg.serial_enabled { "Tty" } else { "Null" }
-    "{\"cpus\":{\"boot_vcpus\":${cfg.vcpus},\"max_vcpus\":${cfg.vcpus}},\"memory\":{\"size\":$mem_bytes,\"shared\":$shared_str,\"mergeable\":false,\"hugepages\":false},\"serial\":{\"mode\":\"$ser_mode\"},\"console\":{\"mode\":\"Off\"},\"landlock_enable\":$ll_str}"
+    let ser_mode = if !cfg.serial_enabled { "Null" } else if cfg.serial_file is .Some(_) { "File" } else { "Tty" }
+
+    let disks_json = "["
+    let i = 0u64
+    while i < cfg.disks.len() {
+        let d = cfg.disks[i]
+        let sep = if i > 0u64 { "," } else { "" }
+        let ro = if d.readonly { "true" } else { "false" }
+        let dr = if d.direct { "true" } else { "false" }
+        disks_json = "$disks_json$sep{\"path\":\"${d.path}\",\"readonly\":$ro,\"direct\":$dr,\"vhost_user\":false,\"id\":\"${d.id}\",\"serial\":\"${d.serial}\",\"image_type\":\"Raw\"}"
+        i += 1u64
+    }
+    disks_json = "$disks_json]"
+
+    let vsock_json = match cfg.vsock {
+        .Some(v) => "{\"cid\":${v.cid},\"socket\":\"${v.socket_path}\",\"id\":\"${v.id}\"}",
+        .None => "null",
+    }
+
+    let fs_json = "["
+    let fi = 0u64
+    while fi < cfg.fs_devs.len() {
+        let f = cfg.fs_devs[fi]
+        let sep = if fi > 0u64 { "," } else { "" }
+        fs_json = "$fs_json$sep{\"tag\":\"${f.tag}\",\"socket\":\"${f.socket_path}\"}"
+        fi += 1u64
+    }
+    fs_json = "$fs_json]"
+
+    let rng_json = match cfg.rng_src {
+        .Some(s) => "{\"src\":\"$s\"}",
+        .None => "{\"src\":\"/dev/urandom\"}",
+    }
+
+    let ll_rules_json = "["
+    let li = 0u64
+    while li < cfg.landlock_rules.len() {
+        let r = cfg.landlock_rules[li]
+        let sep = if li > 0u64 { "," } else { "" }
+        let acc = if r.allow_write { "rw" } else { "ro" }
+        ll_rules_json = "$ll_rules_json$sep{\"path\":\"${r.path}\",\"access\":\"$acc\"}"
+        li += 1u64
+    }
+    ll_rules_json = "$ll_rules_json]"
+
+    "{\"cpus\":{\"boot_vcpus\":${cfg.vcpus},\"max_vcpus\":${cfg.vcpus}},\"memory\":{\"size\":$mem_bytes,\"shared\":$shared_str,\"mergeable\":false,\"hugepages\":false},\"disks\":$disks_json,\"vsock\":$vsock_json,\"fs\":$fs_json,\"rng\":$rng_json,\"serial\":{\"mode\":\"$ser_mode\"},\"console\":{\"mode\":\"Off\"},\"landlock_enable\":$ll_str,\"landlock_rules\":$ll_rules_json}"
 }
 
 struct VcpuThreadArg {
@@ -476,14 +530,34 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     }
     defer KvmShim.munmap(ram_ptr, mem_size)
 
-    let mem_region = KvmUserspaceMemoryRegion {
+    let low_limit = 0xc0000000u64 // 3 GiB PCI/MMIO hole
+    let low_size = if mem_size <= low_limit { mem_size } else { low_limit }
+    let mem_region0 = KvmUserspaceMemoryRegion {
         slot: 0u32,
         flags: 0u32,
         guest_phys_addr: 0u64,
-        memory_size: mem_size,
+        memory_size: low_size,
         userspace_addr: ram_ptr.raw(),
     }
-    let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region)?
+    let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region0)?
+    if mem_size > low_limit {
+        let high_size = mem_size - low_limit
+        let mem_region1 = KvmUserspaceMemoryRegion {
+            slot: 1u32,
+            flags: 0u32,
+            guest_phys_addr: 0x100000000u64,
+            memory_size: high_size,
+            userspace_addr: ram_ptr.raw() + low_limit,
+        }
+        let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
+    }
+
+    if cfg.serial_file is .Some(sf) {
+        let _ = provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(sf) ?? c""
+            KvmShim.serial_open_file(cs)?
+        }
+    }
 
     // Initialize Virtio-MMIO devices
     let mmio_bus = MmioBus.new()
@@ -552,12 +626,12 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         if KvmShim.snapshot_apply_vm_state(vm_fd) < 0i32 {
             fail BootError.InvalidElf
         }
+        mmio_bus.restore_from_snapshot()
         std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (cow=$used_cow_restore vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
     } else {
         let .Some(kpath) = cfg.kernel else { fail BootError.InvalidElf }
-        let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"
         write_acpi_tables(guest_mem, num_vcpus, mmio_bus.total_slots().to_u32())?
-        let loaded = load_pvh_kernel_fd(guest_mem, kpath, cfg.initramfs, full_cmdline)?
+        let loaded = load_pvh_kernel_fd(guest_mem, kpath, cfg.initramfs, cfg.cmdline)?
         entry_gpa = loaded.entry_gpa
         std.sys.Stdio.eprintln(
             "[blood-hypervisor] Booting: vcpus=$num_vcpus ram=${cfg.memory_mib}MiB shared=${cfg.shared_memory} disks=${mmio_bus.disks.len()} vsock=$has_vsock mmio_slots=${mmio_bus.total_slots()}"
@@ -588,9 +662,13 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             vcpus: num_vcpus,
             guest_mem,
             config_json: build_config_json(cfg),
+            mmio: mmio_shared.share(),
         }
-        if std.sys.Thread.spawn(move aarg, { move a => api_server_loop(move a) }) is .Ok(th) {
-            threads.push_linear(move th)
+        match std.sys.Thread.spawn(move aarg, { move a => api_server_loop(move a) }) {
+            .Ok(th) => threads.push_linear(move th),
+            .Err(std.sys.Thread.SpawnError { arg, .. }) => {
+                std.sync.Shared.release_mutex(move arg.mmio)
+            }
         }
     }
 
@@ -655,6 +733,7 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         total_exits += ex
     }
     if memfd >= 0i32 { let _ = KvmShim.close(memfd) }
+    KvmShim.flush_stdout()
     let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
     std.sys.Stdio.eprintln("[blood-hypervisor] Clean shutdown: vcpus=$num_vcpus total_work=$total_exits elapsed=${elapsed_ms}ms")
 }

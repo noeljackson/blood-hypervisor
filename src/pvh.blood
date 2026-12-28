@@ -167,7 +167,9 @@ pub fn load_pvh_kernel_fd(
         }
     }
 
-    // E820 memmap (3 entries)
+    // E820 memmap (3 entries <= 3 GiB, 4 entries > 3 GiB with 3..4 GiB MMIO hole)
+    let low_limit = 0xc0000000u64
+    let low_ram = if mem.size <= low_limit { mem.size } else { low_limit }
     mem.write_u64_le(PVH_MEMMAP_GPA + 0u64, 0u64)?
     mem.write_u64_le(PVH_MEMMAP_GPA + 8u64, 0x9fc00u64)?
     mem.write_u32_le(PVH_MEMMAP_GPA + 16u64, 1u32)?
@@ -176,11 +178,19 @@ pub fn load_pvh_kernel_fd(
     mem.write_u64_le(PVH_MEMMAP_GPA + 32u64, 0x60400u64)?
     mem.write_u32_le(PVH_MEMMAP_GPA + 40u64, 2u32)?
     mem.write_u32_le(PVH_MEMMAP_GPA + 44u64, 0u32)?
-    if mem.size <= 0x100000u64 { fail BootError.OutOfMemory }
+    if low_ram <= 0x100000u64 { fail BootError.OutOfMemory }
     mem.write_u64_le(PVH_MEMMAP_GPA + 48u64, 0x100000u64)?
-    mem.write_u64_le(PVH_MEMMAP_GPA + 56u64, mem.size - 0x100000u64)?
+    mem.write_u64_le(PVH_MEMMAP_GPA + 56u64, low_ram - 0x100000u64)?
     mem.write_u32_le(PVH_MEMMAP_GPA + 64u64, 1u32)?
     mem.write_u32_le(PVH_MEMMAP_GPA + 68u64, 0u32)?
+    let e820_entries = 3u32
+    if mem.size > low_limit {
+        mem.write_u64_le(PVH_MEMMAP_GPA + 72u64, 0x100000000u64)?
+        mem.write_u64_le(PVH_MEMMAP_GPA + 80u64, mem.size - low_limit)?
+        mem.write_u32_le(PVH_MEMMAP_GPA + 88u64, 1u32)?
+        mem.write_u32_le(PVH_MEMMAP_GPA + 92u64, 0u32)?
+        e820_entries = 4u32
+    }
 
     // hvm_start_info
     mem.zero_range(PVH_START_INFO_GPA, 64u64)?
@@ -193,7 +203,7 @@ pub fn load_pvh_kernel_fd(
     mem.write_u64_le(PVH_START_INFO_GPA + 0x18u64, PVH_CMDLINE_GPA)?
     mem.write_u64_le(PVH_START_INFO_GPA + 0x20u64, ACPI_RSDP_GPA)?
     mem.write_u64_le(PVH_START_INFO_GPA + 0x28u64, PVH_MEMMAP_GPA)?
-    mem.write_u32_le(PVH_START_INFO_GPA + 0x30u64, 3u32)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x30u64, e820_entries)?
     mem.write_u32_le(PVH_START_INFO_GPA + 0x34u64, 0u32)?
 
     // Flat 32-bit GDT

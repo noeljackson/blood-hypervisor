@@ -138,10 +138,18 @@ int32_t bhv_kvm_irq_line(int32_t vm_fd, uint32_t irq, uint32_t level) {
 
 static uint8_t g_stdout_buf[512];
 static size_t g_stdout_len = 0;
+static int g_serial_fd = 1;
+
+int32_t bhv_serial_open_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    g_serial_fd = fd;
+    return 0;
+}
 
 void bhv_flush_stdout(void) {
     if (g_stdout_len > 0) {
-        ssize_t r = write(1, g_stdout_buf, g_stdout_len);
+        ssize_t r = write(g_serial_fd, g_stdout_buf, g_stdout_len);
         (void)r;
         g_stdout_len = 0;
     }

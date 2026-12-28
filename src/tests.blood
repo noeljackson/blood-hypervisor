@@ -1,0 +1,42 @@
+namespace blood_hypervisor
+
+test "KVM @repr(C) struct ABI sizes match Linux x86_64 kernel headers" {
+    assert_kvm_abi_sizes()
+}
+
+test "Serial16550 LSR reports TX empty and DLAB divisor latch round-trips" {
+    let s = Serial16550.new(false)
+    assert s.io_in(5u16) == 0x60u8 // THRE | TEMT
+    assert s.io_in(6u16) == 0xb0u8 // DCD | DSR | CTS
+    // Enable DLAB and write divisor 0x0102
+    provide { KvmShim } {
+        s.io_out(-1i32, 3u16, 0x83u8)
+        s.io_out(-1i32, 0u16, 0x02u8)
+        s.io_out(-1i32, 1u16, 0x01u8)
+    }
+    assert s.io_in(0u16) == 0x02u8
+    assert s.io_in(1u16) == 0x01u8
+}
+
+test "VirtioMmioState register read/write and feature negotiation" {
+    let st = VirtioMmioState.new(VIRTIO_ID_BLK, 5u32, 1u64 << 9u64)
+    let qs = [VirtQueue.new(256u16)]
+    assert st.read_reg(VIRTIO_MMIO_MAGIC_VALUE, qs) == VIRTIO_MMIO_MAGIC
+    assert st.read_reg(VIRTIO_MMIO_VERSION, qs) == 2u32
+    assert st.read_reg(VIRTIO_MMIO_DEVICE_ID, qs) == VIRTIO_ID_BLK
+    assert st.read_reg(VIRTIO_MMIO_QUEUE_NUM_MAX, qs) == 256u32
+    // Feature page 0 has bit 9 (FLUSH); feature page 1 has bit 0 (VIRTIO_F_VERSION_1)
+    assert st.read_reg(VIRTIO_MMIO_DEVICE_FEATURES, qs) == (1u32 << 9u32)
+    let _ = st.write_reg(VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1u32, mut qs)
+    assert st.read_reg(VIRTIO_MMIO_DEVICE_FEATURES, qs) == 1u32
+    // Queue setup + notify returns .Some(0)
+    let _ = st.write_reg(VIRTIO_MMIO_QUEUE_SEL, 0u32, mut qs)
+    let _ = st.write_reg(VIRTIO_MMIO_QUEUE_NUM, 128u32, mut qs)
+    let _ = st.write_reg(VIRTIO_MMIO_QUEUE_READY, 1u32, mut qs)
+    assert qs[0u64].size == 128u16
+    assert qs[0u64].ready
+    assert st.write_reg(VIRTIO_MMIO_QUEUE_NOTIFY, 0u32, mut qs) is .Some(0u32)
+    // Resetting status=0 resets all queues
+    let _ = st.write_reg(VIRTIO_MMIO_STATUS, 0u32, mut qs)
+    assert !qs[0u64].ready
+}
