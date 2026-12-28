@@ -308,12 +308,22 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
                         k += 1u64
                     }
                 }
-            } else if port == 0x64u16 && dir == KVM_EXIT_IO_OUT {
-                let cmd = ptr_read_u8(kvm_run, data_off)
-                if cmd == 0xfeu8 {
-                    KvmShim.request_shutdown()
-                    break
+            } else if port == 0x64u16 {
+                if dir == KVM_EXIT_IO_OUT {
+                    let cmd = ptr_read_u8(kvm_run, data_off)
+                    if cmd == 0xfeu8 {
+                        KvmShim.request_shutdown()
+                        break
+                    }
+                } else {
+                    // i8042 status register: return 0x00 (input buffer empty) so kb_wait() doesn't spin 65,536x!
+                    ptr_write_u8(kvm_run, data_off, 0x00u8)
                 }
+            } else if port == 0x60u16 && dir == KVM_EXIT_IO_IN {
+                ptr_write_u8(kvm_run, data_off, 0x00u8)
+            } else if port == 0x80u16 {
+                // Legacy POST delay port (no-op)
+                if dir == KVM_EXIT_IO_IN { ptr_write_u8(kvm_run, data_off, 0x00u8) }
             } else if port == 0xcf9u16 && dir == KVM_EXIT_IO_OUT {
                 let cmd = ptr_read_u8(kvm_run, data_off)
                 if (cmd & 0x06u8) != 0u8 {
@@ -532,14 +542,9 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
     } else {
         let .Some(kpath) = cfg.kernel else { fail BootError.InvalidElf }
-        let kernel_bytes = std.sys.Fs.read(kpath)?
-        let initrd_vec: Vec<u8> = match cfg.initramfs {
-            .Some(p) => std.sys.Fs.read(p)?,
-            .None => Vec.new(),
-        }
         let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"
         write_acpi_tables(guest_mem, num_vcpus, mmio_bus.total_slots().to_u32())?
-        let loaded = load_pvh_kernel(guest_mem, kernel_bytes.view_of(), initrd_vec.view_of(), full_cmdline)?
+        let loaded = load_pvh_kernel_fd(guest_mem, kpath, cfg.initramfs, full_cmdline)?
         entry_gpa = loaded.entry_gpa
         std.sys.Stdio.eprintln(
             "[blood-hypervisor] Booting: vcpus=$num_vcpus ram=${cfg.memory_mib}MiB shared=${cfg.shared_memory} disks=${mmio_bus.disks.len()} vsock=$has_vsock mmio_slots=${mmio_bus.total_slots()}"

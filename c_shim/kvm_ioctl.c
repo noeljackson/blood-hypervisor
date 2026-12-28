@@ -9,6 +9,24 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+int32_t bhv_open_ro(const char *path) {
+    return (int32_t)open(path, O_RDONLY | O_CLOEXEC);
+}
+
+int64_t bhv_pread_buf(int32_t fd, uint8_t *dst, uint64_t len, uint64_t file_off) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, dst + done, (size_t)(len - done), (off_t)(file_off + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
 int32_t bhv_open_rw(const char *path) {
     return (int32_t)open(path, O_RDWR | O_CLOEXEC);
 }
@@ -101,9 +119,23 @@ int32_t bhv_kvm_irq_line(int32_t vm_fd, uint32_t irq, uint32_t level) {
     return (int32_t)ioctl(vm_fd, KVM_IRQ_LINE, &il);
 }
 
+static uint8_t g_stdout_buf[512];
+static size_t g_stdout_len = 0;
+
+void bhv_flush_stdout(void) {
+    if (g_stdout_len > 0) {
+        ssize_t r = write(1, g_stdout_buf, g_stdout_len);
+        (void)r;
+        g_stdout_len = 0;
+    }
+}
+
 int32_t bhv_write_stdout_byte(uint8_t b) {
-    ssize_t n = write(1, &b, 1);
-    return (n == 1) ? 0 : -1;
+    g_stdout_buf[g_stdout_len++] = b;
+    if (b == '\n' || g_stdout_len >= sizeof(g_stdout_buf)) {
+        bhv_flush_stdout();
+    }
+    return 0;
 }
 
 void bhv_memcpy_to_guest(uint8_t *dst, const uint8_t *src, uint64_t len) {

@@ -92,6 +92,8 @@ pub struct KvmRegs {
 }
 
 pub shareable extern service KvmShim {
+    fn open_ro(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bhv_open_ro"
+    fn pread_buf(fd: i32, @ptr mut dst: [u8], len: u64, file_off: u64) -> i64 = "bhv_pread_buf"
     fn open_rw(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "bhv_open_rw"
     fn close(fd: i32) -> i32 = "bhv_close"
     fn ioctl_val(fd: i32, req: u64, arg: u64) -> i32 fails { std.os.Errno } = "bhv_ioctl_val"

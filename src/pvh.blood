@@ -72,6 +72,139 @@ priv fn find_pvh_note_entry(elf: [u8], off: u64, size: u64) -> Option<u64> {
     }
 }
 
+pub fn load_pvh_kernel_fd(
+    mem: GuestMem,
+    kernel_path: str,
+    initrd_path: Option<str>,
+    cmdline: str,
+) -> PvhLoadResult needs { std.Unsafe, KvmShim } fails { std.os.Errno, BootError, MemError } {
+    let kfd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(kernel_path) ?? c""
+        KvmShim.open_ro(cp)?
+    }
+    defer KvmShim.close(kfd)
+
+    // Read first 4 KiB (ELF64 header + all program headers) directly without reading whole file
+    let hdr = std.Vec.zeroed_u8(4096u64)
+    let got = KvmShim.pread_buf(kfd, mut hdr.view_of_mut(), 4096u64, 0u64)
+    if got < 64i64 { fail BootError.InvalidElf }
+    let h = hdr.view_of()
+    if h[0u64] != 0x7fu8 || h[1u64] != 0x45u8 || h[2u64] != 0x4cu8 || h[3u64] != 0x46u8
+        || h[4u64] != 2u8 || h[5u64] != 1u8
+    {
+        fail BootError.InvalidElf
+    }
+    if rd_u16_le(h, 18u64) != 62u16 { fail BootError.InvalidElf }
+    let e_phoff = rd_u64_le(h, 32u64)
+    let e_phentsize = rd_u16_le(h, 54u64).to_u64()
+    let e_phnum = rd_u16_le(h, 56u64).to_u64()
+    if e_phentsize < 56u64 || e_phoff + e_phentsize * e_phnum > 4096u64 {
+        fail BootError.InvalidElf
+    }
+
+    let pvh_entry_opt: Option<u64> = .None
+    let kernel_end: u64 = 0x100000u64
+
+    let i = 0u64
+    while i < e_phnum {
+        let ph = e_phoff + i * e_phentsize
+        let p_type   = rd_u32_le(h, ph)
+        let p_offset = rd_u64_le(h, ph + 8u64)
+        let p_paddr  = rd_u64_le(h, ph + 24u64)
+        let p_filesz = rd_u64_le(h, ph + 32u64)
+        let p_memsz  = rd_u64_le(h, ph + 40u64)
+
+        if p_type == PT_LOAD && p_memsz > 0u64 {
+            mem.check(p_paddr, p_memsz)?
+            if p_filesz > 0u64 {
+                let n = KvmShim.pread_to_guest(kfd, mem.base, p_paddr, p_filesz, p_offset)
+                if n < 0i64 { fail BootError.InvalidElf }
+            }
+            if p_memsz > p_filesz {
+                mem.zero_range(p_paddr + p_filesz, p_memsz - p_filesz)?
+            }
+            let seg_end = p_paddr + p_memsz
+            if seg_end > kernel_end { kernel_end = seg_end }
+        } else if p_type == PT_NOTE && p_filesz > 0u64 && p_filesz <= 65536u64 {
+            let note_buf = std.Vec.zeroed_u8(p_filesz)
+            let ngot = KvmShim.pread_buf(kfd, mut note_buf.view_of_mut(), p_filesz, p_offset)
+            if ngot > 0i64 {
+                if find_pvh_note_entry(note_buf.view_of(), 0u64, ngot.to_u64()) is .Some(entry) {
+                    pvh_entry_opt = .Some(entry)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let .Some(entry_gpa) = pvh_entry_opt else { fail BootError.MissingPvhEntry }
+
+    let cmd_bytes = std.bytes.of_str(cmdline)
+    mem.write_slice(PVH_CMDLINE_GPA, cmd_bytes.view_of())?
+    mem.write_u8(PVH_CMDLINE_GPA + cmd_bytes.len(), 0u8)?
+
+    let nr_modules = 0u32
+    let initrd_gpa = 0u64
+    let initrd_len = 0u64
+    if initrd_path is .Some(ip) {
+        let ifd = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(ip) ?? c""
+            KvmShim.open_ro(cp)?
+        }
+        defer KvmShim.close(ifd)
+        let isz = KvmShim.file_size(ifd)
+        if isz > 0i64 {
+            initrd_gpa = align_up(kernel_end + 0x100000u64, 4096u64)
+            initrd_len = isz.to_u64()
+            mem.check(initrd_gpa, initrd_len)?
+            let n = KvmShim.pread_to_guest(ifd, mem.base, initrd_gpa, initrd_len, 0u64)
+            if n < 0i64 { fail BootError.InvalidElf }
+            mem.write_u64_le(PVH_MODLIST_GPA + 0u64, initrd_gpa)?
+            mem.write_u64_le(PVH_MODLIST_GPA + 8u64, initrd_len)?
+            mem.write_u64_le(PVH_MODLIST_GPA + 16u64, 0u64)?
+            mem.write_u64_le(PVH_MODLIST_GPA + 24u64, 0u64)?
+            nr_modules = 1u32
+        }
+    }
+
+    // E820 memmap (3 entries)
+    mem.write_u64_le(PVH_MEMMAP_GPA + 0u64, 0u64)?
+    mem.write_u64_le(PVH_MEMMAP_GPA + 8u64, 0x9fc00u64)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 16u64, 1u32)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 20u64, 0u32)?
+    mem.write_u64_le(PVH_MEMMAP_GPA + 24u64, 0x9fc00u64)?
+    mem.write_u64_le(PVH_MEMMAP_GPA + 32u64, 0x60400u64)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 40u64, 2u32)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 44u64, 0u32)?
+    if mem.size <= 0x100000u64 { fail BootError.OutOfMemory }
+    mem.write_u64_le(PVH_MEMMAP_GPA + 48u64, 0x100000u64)?
+    mem.write_u64_le(PVH_MEMMAP_GPA + 56u64, mem.size - 0x100000u64)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 64u64, 1u32)?
+    mem.write_u32_le(PVH_MEMMAP_GPA + 68u64, 0u32)?
+
+    // hvm_start_info
+    mem.zero_range(PVH_START_INFO_GPA, 64u64)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x00u64, XEN_HVM_START_MAGIC)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x04u64, 1u32)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x08u64, 0u32)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x0cu64, nr_modules)?
+    let modlist_addr = if nr_modules > 0u32 { PVH_MODLIST_GPA } else { 0u64 }
+    mem.write_u64_le(PVH_START_INFO_GPA + 0x10u64, modlist_addr)?
+    mem.write_u64_le(PVH_START_INFO_GPA + 0x18u64, PVH_CMDLINE_GPA)?
+    mem.write_u64_le(PVH_START_INFO_GPA + 0x20u64, ACPI_RSDP_GPA)?
+    mem.write_u64_le(PVH_START_INFO_GPA + 0x28u64, PVH_MEMMAP_GPA)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x30u64, 3u32)?
+    mem.write_u32_le(PVH_START_INFO_GPA + 0x34u64, 0u32)?
+
+    // Flat 32-bit GDT
+    mem.write_u64_le(PVH_GDT_GPA + 0u64, 0u64)?
+    mem.write_u64_le(PVH_GDT_GPA + 8u64, 0x00cf9b000000ffffu64)?
+    mem.write_u64_le(PVH_GDT_GPA + 16u64, 0x00cf93000000ffffu64)?
+    mem.write_u64_le(PVH_GDT_GPA + 24u64, 0x00008b0000000067u64)?
+
+    PvhLoadResult { entry_gpa, kernel_end_gpa: kernel_end, initrd_gpa, initrd_len }
+}
+
 pub fn load_pvh_kernel(
     mem: GuestMem,
     kernel_bytes: [u8],

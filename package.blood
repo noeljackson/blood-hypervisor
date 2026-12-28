@@ -6,6 +6,8 @@ Package {
     deps: []
     ffi: Ffi {
         symbols: [
+            "bhv_open_ro",
+            "bhv_pread_buf",
             "bhv_open_rw",
             "bhv_close",
             "bhv_ioctl_val",
