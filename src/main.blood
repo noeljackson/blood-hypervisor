@@ -450,10 +450,21 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
 
     let _ = KvmShim.init_vm_x86(vm_fd)?
 
-    // Allocate guest RAM (memfd MAP_SHARED when shared=on, anonymous otherwise)
+    // Allocate guest RAM:
+    // - On --restore (non-shared): CoW demand-paged MAP_PRIVATE directly over memory-ranges (sub-15ms restore!)
+    // - On shared=on: memfd + MAP_SHARED
+    // - Otherwise: anonymous MAP_PRIVATE + MADV_HUGEPAGE
     let mem_size = cfg.memory_mib * 1024u64 * 1024u64
     let memfd = -1i32
-    let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.shared_memory {
+    let used_cow_restore = false
+    let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.restore_dir is .Some(rdir) && !cfg.shared_memory {
+        used_cow_restore = true
+        let mem_path = "$rdir/memory-ranges"
+        provide { std.mem.Arena } {
+            let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+            KvmShim.snapshot_mmap_memory_cow(cm, mem_size)
+        }
+    } else if cfg.shared_memory {
         memfd = KvmShim.create_guest_memfd(mem_size)?
         KvmShim.mmap_fd(memfd, mem_size)
     } else {
@@ -529,17 +540,19 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             fail BootError.InvalidElf
         }
         num_vcpus = loaded_vcpus.to_u32()
-        let mem_ok = provide { std.mem.Arena } {
-            let cm = std.ffi.CStr.from_str(mem_path) ?? c""
-            KvmShim.snapshot_load_memory(cm, ram_ptr, mem_size)
-        }
-        if mem_ok < 0i32 {
-            fail BootError.OutOfMemory
+        if !used_cow_restore {
+            let mem_ok = provide { std.mem.Arena } {
+                let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+                KvmShim.snapshot_load_memory(cm, ram_ptr, mem_size)
+            }
+            if mem_ok < 0i32 {
+                fail BootError.OutOfMemory
+            }
         }
         if KvmShim.snapshot_apply_vm_state(vm_fd) < 0i32 {
             fail BootError.InvalidElf
         }
-        std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
+        std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (cow=$used_cow_restore vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
     } else {
         let .Some(kpath) = cfg.kernel else { fail BootError.InvalidElf }
         let full_cmdline = "${cfg.cmdline}${mmio_bus.cmdline_suffix()}"

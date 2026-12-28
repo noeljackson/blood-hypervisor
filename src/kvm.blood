@@ -155,6 +155,7 @@ pub shareable extern service KvmShim {
     fn snapshot_apply_vcpu_state(vcpu_fd: i32, vcpu_id: u32) -> i32 = "bhv_snapshot_apply_vcpu_state"
     fn snapshot_write_memory(memfd: i32, ram: std.ffi.MutPtr<u8>, ram_size: u64, path: std.ffi.CStr) -> i32 = "bhv_snapshot_write_memory"
     fn snapshot_load_memory(path: std.ffi.CStr, ram: std.ffi.MutPtr<u8>, ram_size: u64) -> i32 = "bhv_snapshot_load_memory"
+    fn snapshot_mmap_memory_cow(path: std.ffi.CStr, ram_size: u64) -> Option<std.ffi.MutPtr<u8>> = "bhv_snapshot_mmap_memory_cow"
     fn landlock_create() -> i32 = "bhv_landlock_create"
     fn landlock_add_path(ruleset_fd: i32, path: std.ffi.CStr, allow_write: u32) -> i32 = "bhv_landlock_add_path"
     fn landlock_restrict(ruleset_fd: i32) -> i32 = "bhv_landlock_restrict"

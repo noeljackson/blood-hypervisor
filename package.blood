@@ -67,6 +67,7 @@ Package {
             "bhv_snapshot_apply_vcpu_state",
             "bhv_snapshot_write_memory",
             "bhv_snapshot_load_memory",
+            "bhv_snapshot_mmap_memory_cow",
             "bhv_landlock_create",
             "bhv_landlock_add_path",
             "bhv_landlock_restrict",

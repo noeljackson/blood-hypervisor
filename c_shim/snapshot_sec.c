@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -212,6 +213,16 @@ int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ra
     }
     close(out);
     return 0;
+}
+
+void *bhv_snapshot_mmap_memory_cow(const char *path, uint64_t ram_size) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    void *p = mmap(NULL, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return NULL;
+    madvise(p, (size_t)ram_size, MADV_HUGEPAGE);
+    return p;
 }
 
 int32_t bhv_snapshot_load_memory(const char *path, uint8_t *ram, uint64_t ram_size) {
