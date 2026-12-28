@@ -4,7 +4,9 @@ const VIRTIO_BLK_F_SIZE_MAX: u64       = 1u64 << 1u64
 const VIRTIO_BLK_F_SEG_MAX: u64        = 1u64 << 2u64
 const VIRTIO_BLK_F_RO: u64             = 1u64 << 5u64
 const VIRTIO_BLK_F_FLUSH: u64          = 1u64 << 9u64
+const VIRTIO_BLK_F_MQ: u64             = 1u64 << 12u64
 const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1u64 << 28u64
+const VIRTIO_RING_F_EVENT_IDX: u64     = 1u64 << 29u64
 
 const VIRTIO_BLK_T_IN: u32     = 0u32
 const VIRTIO_BLK_T_OUT: u32    = 1u32
@@ -25,9 +27,11 @@ pub struct DiskSpec {
 
 pub struct VirtioBlk {
     pub slot: u32,
-    pub fast_active: bool,
+    pub fast0: bool,
+    pub fast1: bool,
     pub mmio: VirtioMmioState,
-    pub queue: VirtQueue,
+    pub q0: VirtQueue,
+    pub q1: VirtQueue,
     pub fd: i32,
     pub num_sectors: u64,
     pub readonly: bool,
@@ -48,13 +52,17 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
     let feats = VIRTIO_BLK_F_SIZE_MAX
         | VIRTIO_BLK_F_SEG_MAX
         | VIRTIO_BLK_F_FLUSH
+        | VIRTIO_BLK_F_MQ
         | VIRTIO_RING_F_INDIRECT_DESC
+        | VIRTIO_RING_F_EVENT_IDX
         | (if spec.readonly { VIRTIO_BLK_F_RO } else { 0u64 })
     VirtioBlk {
         slot,
-        fast_active: false,
+        fast0: false,
+        fast1: false,
         mmio: VirtioMmioState.new(VIRTIO_ID_BLK, irq, feats),
-        queue: VirtQueue.new(512u16),
+        q0: VirtQueue.new(512u16),
+        q1: VirtQueue.new(512u16),
         fd,
         num_sectors: sectors,
         readonly: spec.readonly,
@@ -66,11 +74,13 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
 
 pub fn VirtioBlk.read_config(blk: VirtioBlk, off: u64, len: u64) -> u64 {
     // Virtio-blk config space (spec 5.2.4):
-    //   0..7:  capacity (u64 LE in 512B sectors)
-    //   8..11: size_max (u32 LE = 1 MiB)
-    //  12..15: seg_max  (u32 LE = 254)
+    //   0..7:  capacity   (u64 LE in 512B sectors)
+    //   8..11: size_max   (u32 LE = 1 MiB)
+    //  12..15: seg_max    (u32 LE = 254)
+    //  34..35: num_queues (u16 LE = 2, VIRTIO_BLK_F_MQ)
     let size_max = 1048576u64
     let seg_max = 254u64
+    let num_queues = 2u64
     let val = 0u64
     let i = 0u64
     while i < len && i < 8u64 {
@@ -81,6 +91,10 @@ pub fn VirtioBlk.read_config(blk: VirtioBlk, off: u64, len: u64) -> u64 {
             (size_max >> ((pos - 8u64) * 8u64)) & 0xffu64
         } else if pos < 16u64 {
             (seg_max >> ((pos - 12u64) * 8u64)) & 0xffu64
+        } else if pos == 34u64 {
+            num_queues & 0xffu64
+        } else if pos == 35u64 {
+            (num_queues >> 8u64) & 0xffu64
         } else {
             0u64
         }
@@ -94,10 +108,13 @@ pub fn VirtioBlk.mmio_read(blk: VirtioBlk, off: u64, len: u64) -> u64 needs { Kv
     if off >= VIRTIO_MMIO_CONFIG_BASE {
         return blk.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
     }
-    let qs = [blk.queue]
+    let qs = [blk.q0, blk.q1]
     let v = blk.mmio.read_reg(off, qs)
-    if off == VIRTIO_MMIO_INTERRUPT_STATUS && blk.fast_active {
-        return (v | KvmShim.blk_fast_irq_status(blk.slot)).to_u64()
+    if off == VIRTIO_MMIO_INTERRUPT_STATUS {
+        let st = v
+        if blk.fast0 { st = st | KvmShim.blk_fast_irq_status(blk.slot * 2u32) }
+        if blk.fast1 { st = st | KvmShim.blk_fast_irq_status(blk.slot * 2u32 + 1u32) }
+        return st.to_u64()
     }
     v.to_u64()
 }
@@ -110,39 +127,53 @@ pub fn VirtioBlk.mmio_write(
     val: u32,
 ) needs { KvmShim } {
     if off >= VIRTIO_MMIO_CONFIG_BASE { return }
-    if off == VIRTIO_MMIO_INTERRUPT_ACK && blk.fast_active {
-        KvmShim.blk_fast_irq_ack(blk.slot, val)
+    if off == VIRTIO_MMIO_INTERRUPT_ACK {
+        if blk.fast0 { KvmShim.blk_fast_irq_ack(blk.slot * 2u32, val) }
+        if blk.fast1 { KvmShim.blk_fast_irq_ack(blk.slot * 2u32 + 1u32, val) }
     }
-    let qs = [blk.queue]
+    let qs = [blk.q0, blk.q1]
     let notify = blk.mmio.write_reg(off, val, mut qs)
-    blk.queue = qs[0u64]
-    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 && !blk.fast_active {
+    blk.q0 = qs[0u64]
+    blk.q1 = qs[1u64]
+    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 {
+        let qidx = blk.mmio.queue_sel
         let mmio_gpa = VIRTIO_MMIO_BASE_GPA + blk.slot.to_u64() * VIRTIO_MMIO_STRIDE
         let ro = if blk.readonly { 1u32 } else { 0u32 }
-        let ok = provide { std.mem.Arena } {
-            let cs = std.ffi.CStr.from_str(blk.serial) ?? c""
-            KvmShim.blk_fast_activate(
-                blk.slot, vm_fd, blk.fd, blk.mmio.irq, ro,
-                mem.base, mem.size, mmio_gpa,
-                blk.queue.desc_gpa, blk.queue.avail_gpa, blk.queue.used_gpa,
-                blk.queue.size, blk.queue.next_avail, blk.queue.next_used, cs
-            )
-        }
-        if ok == 0i32 {
-            blk.fast_active = true
+        if qidx == 0u32 && !blk.fast0 {
+            let ok = provide { std.mem.Arena } {
+                let cs = std.ffi.CStr.from_str(blk.serial) ?? c""
+                KvmShim.blk_fast_activate(
+                    blk.slot * 2u32, 0u32, vm_fd, blk.fd, blk.mmio.irq, ro,
+                    mem.base, mem.size, mmio_gpa,
+                    blk.q0.desc_gpa, blk.q0.avail_gpa, blk.q0.used_gpa,
+                    blk.q0.size, blk.q0.next_avail, blk.q0.next_used, cs
+                )
+            }
+            if ok == 0i32 { blk.fast0 = true }
+        } else if qidx == 1u32 && !blk.fast1 {
+            let ok = provide { std.mem.Arena } {
+                let cs = std.ffi.CStr.from_str(blk.serial) ?? c""
+                KvmShim.blk_fast_activate(
+                    blk.slot * 2u32 + 1u32, 1u32, vm_fd, blk.fd, blk.mmio.irq, ro,
+                    mem.base, mem.size, mmio_gpa,
+                    blk.q1.desc_gpa, blk.q1.avail_gpa, blk.q1.used_gpa,
+                    blk.q1.size, blk.q1.next_avail, blk.q1.next_used, cs
+                )
+            }
+            if ok == 0i32 { blk.fast1 = true }
         }
     }
-    if notify is .Some(_) && !blk.fast_active {
-        blk.process_queue(vm_fd, mem)
+    if notify is .Some(qidx) {
+        if qidx == 0u32 && !blk.fast0 { blk.process_queue(vm_fd, mem) }
     }
 }
 
 priv fn VirtioBlk.process_queue(mut blk: VirtioBlk, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
     let did_work = false
     loop {
-        let .Some(head) = blk.queue.pop_avail(mem) else { break }
+        let .Some(head) = blk.q0.pop_avail(mem) else { break }
         let written = blk.handle_request(mem, head)
-        blk.queue.push_used(mem, head, written)
+        blk.q0.push_used(mem, head, written)
         did_work = true
     }
     if did_work {
@@ -151,7 +182,7 @@ priv fn VirtioBlk.process_queue(mut blk: VirtioBlk, vm_fd: i32, mem: GuestMem) n
 }
 
 priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u32 needs { KvmShim } {
-    let .Some(hdr_desc) = blk.queue.read_desc(mem, head) else { return 0u32 }
+    let .Some(hdr_desc) = blk.q0.read_desc(mem, head) else { return 0u32 }
     if hdr_desc.len < 16u32 || hdr_desc.addr + 16u64 > mem.size {
         return 0u32
     }
@@ -163,7 +194,7 @@ priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u3
     let cur = hdr_desc
     let steps = 0u32
     while (cur.flags & VRING_DESC_F_NEXT) != 0u16 && steps < 256u32 {
-        let .Some(nxt) = blk.queue.read_desc(mem, cur.next) else { break }
+        let .Some(nxt) = blk.q0.read_desc(mem, cur.next) else { break }
         descs.push(nxt)
         cur = nxt
         steps += 1u32
@@ -417,15 +448,22 @@ pub fn blk_worker_loop(arg: BlkWorkerArg) -> u64 needs { KvmShim } {
     // Lock this Blood worker thread down to an 11-syscall Seccomp-BPF allowlist
     let _ = KvmShim.seccomp_install_blk_thread()
 
+    let avail_event_gpa = used_gpa + 4u64 + qsize.to_u64() * 8u64
+    let used_event_gpa = avail_gpa + 4u64 + qsize.to_u64() * 2u64
     let handled = 0u64
     while KvmShim.is_shutdown() == 0u32 {
         if KvmShim.is_paused() != 0u32 {
             KvmShim.sleep_ms(1u32)
             continue
         }
-        if KvmShim.blk_wait_kick(arg.slot, 20i32) <= 0i32 {
-            continue
+        // VIRTIO_RING_F_EVENT_IDX: arm avail_event = na before sleeping, then re-check avail_idx
+        KvmShim.atomic_store_u16_rel_at(arg.guest_mem.base, avail_event_gpa, na)
+        if KvmShim.atomic_load_u16_acq_at(arg.guest_mem.base, avail_gpa + 2u64) == na {
+            if KvmShim.blk_wait_kick(arg.slot, 20i32) <= 0i32 {
+                continue
+            }
         }
+        let old_nu = nu
         let did = false
         loop {
             let avail_idx = KvmShim.atomic_load_u16_acq_at(arg.guest_mem.base, avail_gpa + 2u64)
@@ -449,7 +487,13 @@ pub fn blk_worker_loop(arg: BlkWorkerArg) -> u64 needs { KvmShim } {
         if did {
             KvmShim.blk_slot_set_indices(arg.slot, na, nu)
             KvmShim.atomic_store_u16_rel_at(arg.guest_mem.base, used_gpa + 2u64, nu)
-            KvmShim.blk_signal_irq(arg.slot)
+            // VIRTIO_RING_F_EVENT_IDX: only raise IRQ if used_idx crossed guest's used_event
+            let used_event = KvmShim.atomic_load_u16_acq_at(arg.guest_mem.base, used_event_gpa)
+            let diff_new = (nu - used_event - 1u16)
+            let diff_span = (nu - old_nu)
+            if diff_new < diff_span {
+                KvmShim.blk_signal_irq(arg.slot)
+            }
         }
     }
     handled

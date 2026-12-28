@@ -1,11 +1,19 @@
 namespace blood_hypervisor
 
-// Minimal vhost-user-fs client (--fs tag=...,socket=...)
-// Connects to an external virtiofsd Unix socket and negotiates SET_OWNER + SET_MEM_TABLE (memfd via SCM_RIGHTS).
+// Full vhost-user-fs client (--fs tag=...,socket=...)
+// Negotiates GET_FEATURES, SET_OWNER, SET_FEATURES, SET_MEM_TABLE (memfd via SCM_RIGHTS),
+// and SET_VRING_{NUM,ADDR,BASE,CALL,KICK} with KVM_IOEVENTFD + KVM_IRQFD handoff to virtiofsd.
 
-const VHOST_USER_SET_OWNER: u32     = 3u32
-const VHOST_USER_SET_MEM_TABLE: u32 = 5u32
-const VHOST_USER_VERSION_FLAG: u32  = 1u32
+const VHOST_USER_GET_FEATURES: u32   = 1u32
+const VHOST_USER_SET_FEATURES: u32   = 2u32
+const VHOST_USER_SET_OWNER: u32      = 3u32
+const VHOST_USER_SET_MEM_TABLE: u32  = 5u32
+const VHOST_USER_SET_VRING_NUM: u32  = 8u32
+const VHOST_USER_SET_VRING_ADDR: u32 = 9u32
+const VHOST_USER_SET_VRING_BASE: u32 = 10u32
+const VHOST_USER_SET_VRING_KICK: u32 = 12u32
+const VHOST_USER_SET_VRING_CALL: u32 = 13u32
+const VHOST_USER_VERSION_FLAG: u32   = 1u32
 
 pub struct FsSpec {
     pub tag: str,
@@ -13,12 +21,15 @@ pub struct FsSpec {
 }
 
 pub struct VirtioFs {
+    pub slot: u32,
     pub mmio: VirtioMmioState,
     pub q_hiprio: VirtQueue,
     pub q_req: VirtQueue,
     pub tag: str,
     pub socket_path: str,
     pub sock_fd: i32,
+    pub ram_base: u64,
+    pub vrings_active: bool,
 }
 
 priv fn vhost_write_u32(mut buf: Vec<u8>, v: u32) {
@@ -33,19 +44,36 @@ priv fn vhost_write_u64(mut buf: Vec<u8>, v: u64) {
     vhost_write_u32(mut buf, ((v >> 32u64) & 0xffffffffu64).to_u32())
 }
 
-pub fn VirtioFs.open(spec: FsSpec, irq: u32, memfd: i32, ram_base: u64, ram_size: u64) -> VirtioFs needs { KvmShim } fails { std.os.Errno } {
+pub fn VirtioFs.open(spec: FsSpec, slot: u32, irq: u32, memfd: i32, ram_base: u64, ram_size: u64) -> VirtioFs needs { KvmShim } fails { std.os.Errno } {
     let sock_fd = provide { std.mem.Arena } {
         let cpath = std.ffi.CStr.from_str(spec.socket_path) ?? c""
         KvmShim.unix_connect_nb(cpath)?
     }
-    // 1. Send VHOST_USER_SET_OWNER (12-byte header, size=0)
+    // 1. VHOST_USER_GET_FEATURES (1) -> read 12-byte header + 8-byte u64 feature mask
+    let gf: Vec<u8> = Vec.new()
+    vhost_write_u32(mut gf, VHOST_USER_GET_FEATURES)
+    vhost_write_u32(mut gf, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut gf, 0u32)
+    let _ = KvmShim.unix_send_with_fd(sock_fd, gf.view_of(), gf.len(), -1i32)
+    let gf_reply = [0u8; 20]
+    let _ = KvmShim.unix_recv_exact(sock_fd, mut gf_reply, 20u64)
+
+    // 2. VHOST_USER_SET_OWNER (3)
     let hdr: Vec<u8> = Vec.new()
     vhost_write_u32(mut hdr, VHOST_USER_SET_OWNER)
     vhost_write_u32(mut hdr, VHOST_USER_VERSION_FLAG)
     vhost_write_u32(mut hdr, 0u32)
     let _ = KvmShim.unix_send_with_fd(sock_fd, hdr.view_of(), hdr.len(), -1i32)
 
-    // 2. Send VHOST_USER_SET_MEM_TABLE with guest memfd via SCM_RIGHTS (if memfd >= 0)
+    // 3. VHOST_USER_SET_FEATURES (2): negotiate VIRTIO_F_VERSION_1 (bit 32)
+    let sf: Vec<u8> = Vec.new()
+    vhost_write_u32(mut sf, VHOST_USER_SET_FEATURES)
+    vhost_write_u32(mut sf, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut sf, 8u32)
+    vhost_write_u64(mut sf, VIRTIO_F_VERSION_1)
+    let _ = KvmShim.unix_send_with_fd(sock_fd, sf.view_of(), sf.len(), -1i32)
+
+    // 4. VHOST_USER_SET_MEM_TABLE (5) with guest memfd via SCM_RIGHTS
     if memfd >= 0i32 {
         let msg: Vec<u8> = Vec.new()
         vhost_write_u32(mut msg, VHOST_USER_SET_MEM_TABLE)
@@ -61,13 +89,75 @@ pub fn VirtioFs.open(spec: FsSpec, irq: u32, memfd: i32, ram_base: u64, ram_size
     }
 
     VirtioFs {
+        slot,
         mmio: VirtioMmioState.new(VIRTIO_ID_FS, irq, 0u64),
         q_hiprio: VirtQueue.new(128u16),
         q_req: VirtQueue.new(128u16),
         tag: spec.tag.clone(),
         socket_path: spec.socket_path.clone(),
         sock_fd,
+        ram_base,
+        vrings_active: false,
     }
+}
+
+priv fn VirtioFs.activate_vring(mut fs: VirtioFs, vm_fd: i32, qidx: u32, q: VirtQueue) needs { KvmShim } {
+    let mmio_gpa = VIRTIO_MMIO_BASE_GPA + fs.slot.to_u64() * VIRTIO_MMIO_STRIDE
+    let fds = [-1i32; 2]
+    if KvmShim.vhost_create_vring_fds(vm_fd, mmio_gpa, qidx, fs.mmio.irq, mut fds) < 0i32 {
+        return
+    }
+    let kick_fd = fds[0u64]
+    let call_fd = fds[1u64]
+
+    // SET_VRING_NUM (8)
+    let m_num: Vec<u8> = Vec.new()
+    vhost_write_u32(mut m_num, VHOST_USER_SET_VRING_NUM)
+    vhost_write_u32(mut m_num, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut m_num, 8u32)
+    vhost_write_u32(mut m_num, qidx)
+    vhost_write_u32(mut m_num, q.size.to_u32())
+    let _ = KvmShim.unix_send_with_fd(fs.sock_fd, m_num.view_of(), m_num.len(), -1i32)
+
+    // SET_VRING_ADDR (9): index(4) flags(4) desc(8) used(8) avail(8) log(8) = 40 bytes
+    let m_addr: Vec<u8> = Vec.new()
+    vhost_write_u32(mut m_addr, VHOST_USER_SET_VRING_ADDR)
+    vhost_write_u32(mut m_addr, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut m_addr, 40u32)
+    vhost_write_u32(mut m_addr, qidx)
+    vhost_write_u32(mut m_addr, 0u32)
+    vhost_write_u64(mut m_addr, fs.ram_base + q.desc_gpa)
+    vhost_write_u64(mut m_addr, fs.ram_base + q.used_gpa)
+    vhost_write_u64(mut m_addr, fs.ram_base + q.avail_gpa)
+    vhost_write_u64(mut m_addr, 0u64)
+    let _ = KvmShim.unix_send_with_fd(fs.sock_fd, m_addr.view_of(), m_addr.len(), -1i32)
+
+    // SET_VRING_BASE (10)
+    let m_base: Vec<u8> = Vec.new()
+    vhost_write_u32(mut m_base, VHOST_USER_SET_VRING_BASE)
+    vhost_write_u32(mut m_base, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut m_base, 8u32)
+    vhost_write_u32(mut m_base, qidx)
+    vhost_write_u32(mut m_base, 0u32)
+    let _ = KvmShim.unix_send_with_fd(fs.sock_fd, m_base.view_of(), m_base.len(), -1i32)
+
+    // SET_VRING_CALL (13) with call_fd via SCM_RIGHTS
+    let m_call: Vec<u8> = Vec.new()
+    vhost_write_u32(mut m_call, VHOST_USER_SET_VRING_CALL)
+    vhost_write_u32(mut m_call, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut m_call, 8u32)
+    vhost_write_u64(mut m_call, qidx.to_u64())
+    let _ = KvmShim.unix_send_with_fd(fs.sock_fd, m_call.view_of(), m_call.len(), call_fd)
+
+    // SET_VRING_KICK (12) with kick_fd via SCM_RIGHTS (starts virtiofsd polling this vring!)
+    let m_kick: Vec<u8> = Vec.new()
+    vhost_write_u32(mut m_kick, VHOST_USER_SET_VRING_KICK)
+    vhost_write_u32(mut m_kick, VHOST_USER_VERSION_FLAG)
+    vhost_write_u32(mut m_kick, 8u32)
+    vhost_write_u64(mut m_kick, qidx.to_u64())
+    let _ = KvmShim.unix_send_with_fd(fs.sock_fd, m_kick.view_of(), m_kick.len(), kick_fd)
+
+    fs.vrings_active = true
 }
 
 pub fn VirtioFs.read_config(fs: VirtioFs, off: u64, len: u64) -> u64 {
@@ -94,14 +184,25 @@ pub fn VirtioFs.mmio_read(fs: VirtioFs, off: u64, len: u64) -> u64 {
     if off >= VIRTIO_MMIO_CONFIG_BASE {
         return fs.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
     }
+    if off == VIRTIO_MMIO_INTERRUPT_STATUS && fs.vrings_active {
+        return 1u64 // VIRTIO_MMIO_INT_VRING for KVM_IRQFD notifications from virtiofsd
+    }
     let qs = [fs.q_hiprio, fs.q_req]
     fs.mmio.read_reg(off, qs).to_u64()
 }
 
-pub fn VirtioFs.mmio_write(mut fs: VirtioFs, off: u64, val: u32) {
+pub fn VirtioFs.mmio_write(mut fs: VirtioFs, vm_fd: i32, off: u64, val: u32) needs { KvmShim } {
     if off >= VIRTIO_MMIO_CONFIG_BASE { return }
     let qs = [fs.q_hiprio, fs.q_req]
     let _ = fs.mmio.write_reg(off, val, mut qs)
     fs.q_hiprio = qs[0u64]
     fs.q_req = qs[1u64]
+    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 {
+        let qidx = fs.mmio.queue_sel
+        if qidx == 0u32 {
+            fs.activate_vring(vm_fd, 0u32, fs.q_hiprio)
+        } else if qidx == 1u32 {
+            fs.activate_vring(vm_fd, 1u32, fs.q_req)
+        }
+    }
 }

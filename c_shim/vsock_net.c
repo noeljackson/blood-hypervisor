@@ -1,10 +1,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/kvm.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -103,6 +106,64 @@ int64_t bhv_fd_write_all(int32_t fd, const uint8_t *buf, uint64_t len) {
         done += (uint64_t)n;
     }
     return (int64_t)done;
+}
+
+int32_t bhv_unix_recv_exact(int32_t sock_fd, uint8_t *buf, uint64_t len) {
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = read(sock_fd, buf + done, (size_t)(len - done));
+        if (n > 0) {
+            done += (uint64_t)n;
+            continue;
+        }
+        if (n == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd = { .fd = sock_fd, .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 2000) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int32_t bhv_vhost_create_vring_fds(
+    int32_t vm_fd, uint64_t mmio_gpa, uint32_t qidx, uint32_t irq, int32_t *out_fds
+) {
+    int kick_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int call_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (kick_fd < 0 || call_fd < 0) {
+        if (kick_fd >= 0) close(kick_fd);
+        if (call_fd >= 0) close(call_fd);
+        return -1;
+    }
+    struct kvm_ioeventfd ioev;
+    memset(&ioev, 0, sizeof(ioev));
+    ioev.datamatch = (uint64_t)qidx;
+    ioev.addr = mmio_gpa + 0x50ULL;
+    ioev.len = 4;
+    ioev.fd = kick_fd;
+    ioev.flags = KVM_IOEVENTFD_FLAG_DATAMATCH;
+    if (ioctl(vm_fd, KVM_IOEVENTFD, &ioev) < 0) {
+        close(kick_fd);
+        close(call_fd);
+        return -1;
+    }
+    struct kvm_irqfd irqfd;
+    memset(&irqfd, 0, sizeof(irqfd));
+    irqfd.fd = (uint32_t)call_fd;
+    irqfd.gsi = irq;
+    if (ioctl(vm_fd, KVM_IRQFD, &irqfd) < 0) {
+        ioev.flags |= KVM_IOEVENTFD_FLAG_DEASSIGN;
+        ioctl(vm_fd, KVM_IOEVENTFD, &ioev);
+        close(kick_fd);
+        close(call_fd);
+        return -1;
+    }
+    out_fds[0] = kick_fd;
+    out_fds[1] = call_fd;
+    return 0;
 }
 
 int32_t bhv_unix_send_with_fd(int32_t sock_fd, const uint8_t *msg, uint64_t msg_len, int32_t send_fd) {

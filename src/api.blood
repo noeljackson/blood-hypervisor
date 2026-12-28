@@ -120,8 +120,12 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
         let state_path = "$dir/state.bin"
         let mem_path = "$dir/memory-ranges"
 
-        let w_cfg = try std.sys.Fs.write(cfg_path, std.bytes.of_str(arg.config_json))
-        if w_cfg is .Err(_) {
+        let cfg_bytes = std.bytes.of_str(arg.config_json)
+        let w_cfg = provide { std.mem.Arena } {
+            let cc = std.ffi.CStr.from_str(cfg_path) ?? c""
+            KvmShim.write_small_file(cc, cfg_bytes, cfg_bytes.len())
+        }
+        if w_cfg < 0i32 {
             send_http(cfd, "500 Internal Server Error", "[\"Failed to write config.json: Permission denied\"]")
             return
         }
@@ -138,7 +142,7 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
         }
         let mem_ok = provide { std.mem.Arena } {
             let cm = std.ffi.CStr.from_str(mem_path) ?? c""
-            KvmShim.snapshot_write_memory(arg.memfd, arg.guest_mem.base, arg.guest_mem.size, cm)
+            KvmShim.snapshot_write_memory(arg.vm_fd, arg.memfd, arg.guest_mem.base, arg.guest_mem.size, cm)
         }
         if mem_ok < 0i32 {
             send_http(cfd, "500 Internal Server Error", "[\"Failed to write sparse memory-ranges\"]")

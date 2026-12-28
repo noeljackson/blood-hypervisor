@@ -118,7 +118,7 @@ pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u6
     }
     let fs_idx = slot - cur
     if slot >= cur && fs_idx < bus.fs_devs.len() {
-        bus.fs_devs[fs_idx].mmio_write(off, val)
+        bus.fs_devs[fs_idx].mmio_write(vm_fd, off, val)
         return true
     }
     false
@@ -194,12 +194,17 @@ pub fn MmioBus.save_to_snapshot(bus: MmioBus) needs { KvmShim } {
     let i = 0u64
     while i < bus.disks.len() {
         let d = bus.disks[i]
-        let q = d.queue
-        if d.fast_active {
-            q.next_avail = KvmShim.blk_fast_get_next_avail(d.slot)
-            q.next_used = KvmShim.blk_fast_get_next_used(d.slot)
+        let q0 = d.q0
+        let q1 = d.q1
+        if d.fast0 {
+            q0.next_avail = KvmShim.blk_fast_get_next_avail(d.slot * 2u32)
+            q0.next_used = KvmShim.blk_fast_get_next_used(d.slot * 2u32)
         }
-        save_mmio_and_vq(slot, d.mmio, .Some(q), .None, .None)
+        if d.fast1 {
+            q1.next_avail = KvmShim.blk_fast_get_next_avail(d.slot * 2u32 + 1u32)
+            q1.next_used = KvmShim.blk_fast_get_next_used(d.slot * 2u32 + 1u32)
+        }
+        save_mmio_and_vq(slot, d.mmio, .Some(q0), .Some(q1), .None)
         slot += 1u32
         i += 1u64
     }
@@ -225,9 +230,11 @@ pub fn MmioBus.restore_from_snapshot(mut bus: MmioBus) needs { KvmShim } {
     let i = 0u64
     while i < bus.disks.len() {
         let m = bus.disks[i].mmio
-        let q = bus.disks[i].queue
+        let q0 = bus.disks[i].q0
+        let q1 = bus.disks[i].q1
         bus.disks[i].mmio = load_mmio_state(slot, mut m)
-        bus.disks[i].queue = load_vq_state(slot, 0u32, mut q)
+        bus.disks[i].q0 = load_vq_state(slot, 0u32, mut q0)
+        bus.disks[i].q1 = load_vq_state(slot, 1u32, mut q1)
         slot += 1u32
         i += 1u64
     }

@@ -618,8 +618,9 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     }
     let f_idx = 0u64
     while f_idx < cfg.fs_devs.len() {
-        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
-        let fs = VirtioFs.open(cfg.fs_devs[f_idx], irq, memfd, ram_ptr.raw(), mem_size)?
+        let slot = mmio_bus.total_slots().to_u32()
+        let irq = VIRTIO_MMIO_BASE_IRQ + slot
+        let fs = VirtioFs.open(cfg.fs_devs[f_idx], slot, irq, memfd, ram_ptr.raw(), mem_size)?
         mmio_bus.fs_devs.push(move fs)
         f_idx += 1u64
     }
@@ -691,8 +692,16 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let bi0 = 0u64
     while bi0 < mmio_bus.disks.len() {
         let d = mmio_bus.disks[bi0]
+        // 2 Blood worker threads per disk (VIRTIO_BLK_F_MQ: queue 0 + queue 1)
         blk_args.push(BlkWorkerArg {
-            slot: d.slot,
+            slot: d.slot * 2u32,
+            disk_fd: d.fd,
+            readonly: d.readonly,
+            serial: d.serial.clone(),
+            guest_mem,
+        })
+        blk_args.push(BlkWorkerArg {
+            slot: d.slot * 2u32 + 1u32,
             disk_fd: d.fd,
             readonly: d.readonly,
             serial: d.serial.clone(),

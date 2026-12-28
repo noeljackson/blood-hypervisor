@@ -12,7 +12,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#define BHV_MAX_FAST_BLK 8
+#define BHV_MAX_FAST_BLK 16
 
 // Thin OS/KVM syscall + atomic slot shim for the Blood virtio-blk worker thread.
 // All virtio-blk protocol logic, descriptor walking, INDIRECT_DESC parsing, and
@@ -58,7 +58,7 @@ int32_t bhv_test_gpa_checked(uint64_t gpa, uint64_t len, uint64_t mem_size) {
 }
 
 int32_t bhv_blk_fast_activate(
-    uint32_t slot, int32_t vm_fd, int32_t disk_fd, uint32_t irq, uint32_t readonly,
+    uint32_t slot, uint32_t qidx, int32_t vm_fd, int32_t disk_fd, uint32_t irq, uint32_t readonly,
     uint8_t *ram, uint64_t mem_size, uint64_t mmio_gpa,
     uint64_t desc_gpa, uint64_t avail_gpa, uint64_t used_gpa, uint16_t qsize,
     uint16_t next_avail, uint16_t next_used, const char *serial
@@ -68,8 +68,8 @@ int32_t bhv_blk_fast_activate(
     if (slot >= BHV_MAX_FAST_BLK || qsize == 0 || (qsize & (qsize - 1U)) != 0) return -1;
     uint64_t tmp_off = 0;
     if (gpa_to_off_checked(desc_gpa,  (uint64_t)qsize * 16ULL, mem_size, &tmp_off) < 0) return -1;
-    if (gpa_to_off_checked(avail_gpa, 4ULL + (uint64_t)qsize * 2ULL, mem_size, &tmp_off) < 0) return -1;
-    if (gpa_to_off_checked(used_gpa,  4ULL + (uint64_t)qsize * 8ULL, mem_size, &tmp_off) < 0) return -1;
+    if (gpa_to_off_checked(avail_gpa, 6ULL + (uint64_t)qsize * 2ULL, mem_size, &tmp_off) < 0) return -1;
+    if (gpa_to_off_checked(used_gpa,  6ULL + (uint64_t)qsize * 8ULL, mem_size, &tmp_off) < 0) return -1;
 
     bhv_fast_blk_t *b = &g_fast_blk[slot];
     if (atomic_load_explicit(&b->active, memory_order_acquire)) return 0;
@@ -84,7 +84,7 @@ int32_t bhv_blk_fast_activate(
 
     struct kvm_ioeventfd ioev;
     memset(&ioev, 0, sizeof(ioev));
-    ioev.datamatch = 0;
+    ioev.datamatch = (uint64_t)qidx;
     ioev.addr = mmio_gpa + 0x50ULL; // VIRTIO_MMIO_QUEUE_NOTIFY
     ioev.len = 4;
     ioev.fd = kick_fd;

@@ -1,0 +1,151 @@
+From b78b0e374b98cb1c4ca1087f6e87417caad8b9c6 Mon Sep 17 00:00:00 2001
+From: Noel Jackson <noel@codewire.sh>
+Date: Mon, 28 Dec 2026 21:34:43 +0000
+Subject: [PATCH] Allow shareable std.Unsafe across threads and expose
+ Ptr/MutPtr atomics
+
+Mark std.Unsafe as a shareable service and allow zero-evidence shareable
+service markers to cross parallel closures in compiler/check/service.blood.
+Expose Ptr/MutPtr atomic_load/store/cas/fetch_add for u16/u32/u64 under
+needs { std.Unsafe } in std/ffi/ptr.blood with Thread.spawn tests.
+---
+ compiler/check/service.blood |  4 ++-
+ std/copy.blood               |  2 +-
+ std/ffi/ptr.blood            | 57 ++++++++++++++++++++++++++++++++++++
+ std/ffi/ptr_tests.blood      | 30 +++++++++++++++++++
+ 4 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/compiler/check/service.blood b/compiler/check/service.blood
+index 9c3cd5d..a0fad93 100644
+--- a/compiler/check/service.blood
++++ b/compiler/check/service.blood
+@@ -654,7 +654,9 @@ priv fn service_forwardable(env: Env, s: State, service: blood.SlotPath, at: blo
+         return !is_arena
+     }
+     if !(ambient is BodyAmbient.Parallel) { return true }
+-    service_is_shareable(env, service) && (service_is_foreign(env, service) || blood_service(env, service, at)?)
++    // Any `shareable service` (including zero-evidence capability markers like `std.Unsafe`),
++    // `shareable extern service`, or `std.tasks.Tasks` may cross into a parallel worker.
++    service_is_shareable(env, service)
+ }
+ 
+ pub fn closure_service_wiring_args(env: Env, s: State, service: blood.SlotPath) -> Vec<blood.DiagArg> {
+diff --git a/std/copy.blood b/std/copy.blood
+index 23f5daa..7a5a6cd 100644
+--- a/std/copy.blood
++++ b/std/copy.blood
+@@ -36,7 +36,7 @@ namespace std;
+ 
+ /// The ambient capability unchecked work needs: pointer arithmetic, transmute, uninitialized
+ /// memory. A package that holds it `provide`s it; `main` is never granted it.
+-pub service std.Unsafe {}
++pub shareable service std.Unsafe {}
+ 
+ /// Structurally derived thread-crossing bounds, checked by access at each call.
+ @prelude pub trait std.Portable {}
+diff --git a/std/ffi/ptr.blood b/std/ffi/ptr.blood
+index 5f0361e..c7f5931 100644
+--- a/std/ffi/ptr.blood
++++ b/std/ffi/ptr.blood
+@@ -91,3 +91,60 @@ priv fn ffi_ptr_step(addr: u64, n: u64, size: u64) -> u64 {
+     ffi_ptr_nonnull(addr)
+     addr + n * size
+ }
++
++/// Atomic loads/stores/CAS/RMW on raw C/DMA/virtio pointers (u16, u32, u64).
++/// Trapping on `NULL`; alignment and liveness are the caller's responsibility under `std.Unsafe`.
++pub fn Ptr.atomic_load_u16(p: Ptr<u16>, order: std.sync.Ordering) -> u16 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u16>(p.addr, order)
++}
++pub fn MutPtr.atomic_load_u16(p: MutPtr<u16>, order: std.sync.Ordering) -> u16 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u16>(p.addr, order)
++}
++pub fn MutPtr.atomic_store_u16(p: MutPtr<u16>, value: u16, order: std.sync.Ordering) needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_store_at<u16>(p.addr, value, order)
++}
++
++pub fn Ptr.atomic_load_u32(p: Ptr<u32>, order: std.sync.Ordering) -> u32 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u32>(p.addr, order)
++}
++pub fn MutPtr.atomic_load_u32(p: MutPtr<u32>, order: std.sync.Ordering) -> u32 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u32>(p.addr, order)
++}
++pub fn MutPtr.atomic_store_u32(p: MutPtr<u32>, value: u32, order: std.sync.Ordering) needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_store_at<u32>(p.addr, value, order)
++}
++pub fn MutPtr.atomic_cas_u32(p: MutPtr<u32>, expected: u32, desired: u32, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u32, bool) needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_cas_at<u32>(p.addr, expected, desired, ok, fail_order)
++}
++pub fn MutPtr.atomic_fetch_add_u32(p: MutPtr<u32>, value: u32, order: std.sync.Ordering) -> u32 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_fetch_add_at<u32>(p.addr, value, order)
++}
++
++pub fn Ptr.atomic_load_u64(p: Ptr<u64>, order: std.sync.Ordering) -> u64 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u64>(p.addr, order)
++}
++pub fn MutPtr.atomic_load_u64(p: MutPtr<u64>, order: std.sync.Ordering) -> u64 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_load_at<u64>(p.addr, order)
++}
++pub fn MutPtr.atomic_store_u64(p: MutPtr<u64>, value: u64, order: std.sync.Ordering) needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_store_at<u64>(p.addr, value, order)
++}
++pub fn MutPtr.atomic_cas_u64(p: MutPtr<u64>, expected: u64, desired: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_cas_at<u64>(p.addr, expected, desired, ok, fail_order)
++}
++pub fn MutPtr.atomic_fetch_add_u64(p: MutPtr<u64>, value: u64, order: std.sync.Ordering) -> u64 needs { std.Unsafe } {
++    ffi_ptr_nonnull(p.addr)
++    std.rt.atomic_fetch_add_at<u64>(p.addr, value, order)
++}
+diff --git a/std/ffi/ptr_tests.blood b/std/ffi/ptr_tests.blood
+index e761df2..e1e80be 100644
+--- a/std/ffi/ptr_tests.blood
++++ b/std/ffi/ptr_tests.blood
+@@ -105,3 +105,33 @@ test "Ptr.byte_add and MutPtr.byte_add advance by raw bytes including on zero-si
+         assert mu.byte_add(7u64).raw() == 4103u64
+     }
+ }
++
++test "MutPtr atomic_load/store/cas/fetch_add work across Thread.spawn via shareable std.Unsafe" {
++    provide { std.sys.Threads.Live, HeapProbe, std.Unsafe } {
++        let out: Option<std.ffi.Ptr<u8>> = Option.None
++        if HeapProbe.alloc(mut out, std.ffi.CSize.from_u64(16u64), std.ffi.CSize.from_u64(32u64)) != 0 { assert false; return }
++        let Option.Some(at) = out else { assert false; return }
++        let m = std.ffi.MutPtr.from_raw<u32>(at.raw())
++        m.atomic_store_u32(10u32, std.sync.Ordering.Release)
++        assert m.atomic_load_u32(std.sync.Ordering.Acquire) == 10u32
++        assert std.ffi.Ptr.as_const(m).atomic_load_u32(std.sync.Ordering.Acquire) == 10u32
++        let (prev, ok) = m.atomic_cas_u32(10u32, 25u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
++        assert ok && prev == 10u32
++        let old = m.atomic_fetch_add_u32(5u32, std.sync.Ordering.AcqRel)
++        assert old == 25u32 && m.atomic_load_u32(std.sync.Ordering.Acquire) == 30u32
++        match std.sys.Thread.spawn(at.raw(), { move addr =>
++            let p = std.ffi.MutPtr.from_raw<u32>(addr)
++            let v = p.atomic_load_u32(std.sync.Ordering.Acquire)
++            p.atomic_store_u32(v + 12u32, std.sync.Ordering.Release)
++            v
++        }) {
++            .Ok(th) => {
++                let seen = std.sys.Thread.join(move th)
++                assert seen == 30u32
++                assert m.atomic_load_u32(std.sync.Ordering.Acquire) == 42u32
++            }
++            .Err(_) => { assert false }
++        }
++        HeapProbe.release(at)
++    }
++}
+-- 
+2.43.0
+

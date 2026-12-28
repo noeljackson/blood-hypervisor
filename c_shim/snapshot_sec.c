@@ -121,6 +121,23 @@ void bhv_vcpu_fd_register(uint32_t vcpu_id, int32_t fd) {
     }
 }
 
+int32_t bhv_write_small_file(const char *path, const uint8_t *data, uint64_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, data + done, (size_t)(len - done));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        done += (uint64_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
 int32_t bhv_snapshot_save_state(int32_t vm_fd, uint32_t num_vcpus, const char *path) {
     if (num_vcpus > BHV_MAX_SNAP_VCPUS) return -1;
     bhv_vm_state_blob_t *blob = (bhv_vm_state_blob_t *)calloc(1, sizeof(bhv_vm_state_blob_t));
@@ -339,14 +356,128 @@ static void *bhv_snap_pwrite_worker(void *arg) {
     return NULL;
 }
 
-// Sparse memory dump: tries O(1) FICLONE reflink first, else 4-thread parallel SEEK_DATA/SEEK_HOLE pwrite
-int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ram_size, const char *path) {
+static uint32_t g_dirty_log_armed = 0;
+
+static int bhv_arm_dirty_log(int32_t vm_fd, const uint8_t *ram, uint64_t ram_size) {
+    uint64_t low_limit = 0xc0000000ULL;
+    uint64_t low_size = (ram_size <= low_limit) ? ram_size : low_limit;
+    struct kvm_userspace_memory_region r0 = {
+        .slot = 0,
+        .flags = KVM_MEM_LOG_DIRTY_PAGES,
+        .guest_phys_addr = 0,
+        .memory_size = low_size,
+        .userspace_addr = (uint64_t)(uintptr_t)ram,
+    };
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r0) < 0) return -1;
+    if (ram_size > low_limit) {
+        struct kvm_userspace_memory_region r1 = {
+            .slot = 1,
+            .flags = KVM_MEM_LOG_DIRTY_PAGES,
+            .guest_phys_addr = 0x100000000ULL,
+            .memory_size = ram_size - low_limit,
+            .userspace_addr = (uint64_t)(uintptr_t)ram + low_limit,
+        };
+        if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r1) < 0) return -1;
+    }
+    // Clear initial bitmap so next snapshot sees only newly dirtied pages
+    uint64_t nbits = (low_size + 4095ULL) / 4096ULL;
+    size_t bsz = (size_t)((nbits + 63ULL) / 64ULL) * 8;
+    void *bm = calloc(1, bsz);
+    if (bm) {
+        struct kvm_dirty_log dl = { .slot = 0, .padding1 = 0, .dirty_bitmap = bm };
+        ioctl(vm_fd, KVM_GET_DIRTY_LOG, &dl);
+        free(bm);
+    }
+    if (ram_size > low_limit) {
+        uint64_t hbits = ((ram_size - low_limit) + 4095ULL) / 4096ULL;
+        size_t hbsz = (size_t)((hbits + 63ULL) / 64ULL) * 8;
+        void *hbm = calloc(1, hbsz);
+        if (hbm) {
+            struct kvm_dirty_log dl1 = { .slot = 1, .padding1 = 0, .dirty_bitmap = hbm };
+            ioctl(vm_fd, KVM_GET_DIRTY_LOG, &dl1);
+            free(hbm);
+        }
+    }
+    g_dirty_log_armed = 1;
+    return 0;
+}
+
+static int bhv_flush_dirty_slot(int32_t vm_fd, uint32_t slot, int out_fd, const uint8_t *ram, uint64_t base_off, uint64_t slot_size) {
+    uint64_t npages = (slot_size + 4095ULL) / 4096ULL;
+    size_t nwords = (size_t)((npages + 63ULL) / 64ULL);
+    uint64_t *bm = (uint64_t *)calloc(nwords, sizeof(uint64_t));
+    if (!bm) return -1;
+    struct kvm_dirty_log dl = { .slot = slot, .padding1 = 0, .dirty_bitmap = bm };
+    if (ioctl(vm_fd, KVM_GET_DIRTY_LOG, &dl) < 0) {
+        free(bm);
+        return -1;
+    }
+    // Coalesce contiguous dirty 4 KiB pages into single pwrite() calls
+    uint64_t p = 0;
+    while (p < npages) {
+        uint64_t word = bm[p >> 6];
+        if (word == 0) {
+            p = ((p >> 6) + 1ULL) << 6;
+            continue;
+        }
+        if (!((word >> (p & 63ULL)) & 1ULL)) {
+            p++;
+            continue;
+        }
+        uint64_t start = p;
+        while (p < npages && ((bm[p >> 6] >> (p & 63ULL)) & 1ULL)) {
+            p++;
+        }
+        uint64_t off = base_off + start * 4096ULL;
+        uint64_t len = (p - start) * 4096ULL;
+        if (off + len > base_off + slot_size) len = (base_off + slot_size) - off;
+        uint64_t done = 0;
+        while (done < len) {
+            ssize_t n = pwrite(out_fd, ram + off + done, (size_t)(len - done), (off_t)(off + done));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                free(bm);
+                return -1;
+            }
+            done += (uint64_t)n;
+        }
+    }
+    free(bm);
+    return 0;
+}
+
+// Sparse memory dump:
+//   Fast path 0: Incremental KVM_GET_DIRTY_LOG update if target file already exists and dirty logging is armed!
+//   Fast path 1: O(1) FICLONE reflink if backing FD is on a CoW filesystem (btrfs/xfs/tmpfs)
+//   Fast path 2: 4-thread parallel SEEK_DATA/SEEK_HOLE pwrite
+int32_t bhv_snapshot_write_memory(int32_t vm_fd, int32_t memfd, const uint8_t *ram, uint64_t ram_size, const char *path) {
+    // Fast path 0: Incremental dirty-page update into an existing snapshot image (< 1-2 ms!)
+    if (g_dirty_log_armed && vm_fd >= 0) {
+        int existing = open(path, O_RDWR | O_CLOEXEC);
+        if (existing >= 0) {
+            off_t sz = lseek(existing, 0, SEEK_END);
+            if (sz == (off_t)ram_size) {
+                uint64_t low_limit = 0xc0000000ULL;
+                uint64_t low_size = (ram_size <= low_limit) ? ram_size : low_limit;
+                int ok = bhv_flush_dirty_slot(vm_fd, 0, existing, ram, 0, low_size);
+                if (ok == 0 && ram_size > low_limit) {
+                    ok = bhv_flush_dirty_slot(vm_fd, 1, existing, ram, low_limit, ram_size - low_limit);
+                }
+                close(existing);
+                if (ok == 0) return 0;
+            } else {
+                close(existing);
+            }
+        }
+    }
+
     int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out < 0) return -1;
 
     // Fast path 1: O(1) reflink clone if backing FD is on a CoW filesystem (btrfs/xfs/tmpfs)
     if (memfd >= 0 && ioctl(out, FICLONE, memfd) == 0) {
         close(out);
+        if (!g_dirty_log_armed && vm_fd >= 0) bhv_arm_dirty_log(vm_fd, ram, ram_size);
         return 0;
     }
 
@@ -410,7 +541,11 @@ int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ra
         free(offs);
         free(lens);
         close(out);
-        return (atomic_load(&err) == 0) ? 0 : -1;
+        if (atomic_load(&err) == 0) {
+            if (!g_dirty_log_armed && vm_fd >= 0) bhv_arm_dirty_log(vm_fd, ram, ram_size);
+            return 0;
+        }
+        return -1;
     } else {
         // Anonymous RAM: write only non-zero 4 KiB pages to keep output sparse
         uint8_t zeros[4096];
@@ -426,6 +561,7 @@ int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ra
         }
     }
     close(out);
+    if (!g_dirty_log_armed && vm_fd >= 0) bhv_arm_dirty_log(vm_fd, ram, ram_size);
     return 0;
 }
 
