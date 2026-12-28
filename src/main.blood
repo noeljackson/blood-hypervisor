@@ -596,8 +596,8 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         }
     }
 
-    // Spawn vCPU threads
-    let id = 0u32
+    // Spawn AP vCPU threads (1..num_vcpus-1) and run vCPU 0 directly on the main thread
+    let id = 1u32
     while id < num_vcpus {
         let targ = VcpuThreadArg {
             kvm_fd,
@@ -624,7 +624,19 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         id += 1u32
     }
 
-    let total_exits = 0u64
+    let vcpu0_arg = VcpuThreadArg {
+        kvm_fd,
+        vm_fd,
+        vcpu_id: 0u32,
+        num_vcpus,
+        entry_gpa,
+        is_restore,
+        mmap_size,
+        guest_mem,
+        serial: serial_shared.share(),
+        mmio: mmio_shared.share(),
+    }
+    let total_exits = vcpu_loop(move vcpu0_arg)
     Vec.drain_with(move threads) { move th =>
         let ex = std.sys.Thread.join(move th)
         total_exits += ex

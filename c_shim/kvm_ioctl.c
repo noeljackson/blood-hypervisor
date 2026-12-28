@@ -46,13 +46,18 @@ int32_t bhv_ioctl_ptr(int32_t fd, uint64_t req, void *arg) {
 void *bhv_mmap_anon(uint64_t len) {
     void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return (p == MAP_FAILED) ? NULL : p;
+    if (p == MAP_FAILED) return NULL;
+    // Enable 2 MiB Transparent Huge Pages to slash nested NPT/EPT page faults
+    madvise(p, (size_t)len, MADV_HUGEPAGE);
+    return p;
 }
 
 void *bhv_mmap_fd(int32_t fd, uint64_t len) {
     void *p = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE,
                    MAP_SHARED, fd, 0);
-    return (p == MAP_FAILED) ? NULL : p;
+    if (p == MAP_FAILED) return NULL;
+    madvise(p, (size_t)len, MADV_HUGEPAGE);
+    return p;
 }
 
 int32_t bhv_munmap(void *addr, uint64_t len) {
@@ -79,30 +84,42 @@ int32_t bhv_kvm_init_vm_x86(int32_t vm_fd) {
     return 0;
 }
 
+static struct kvm_cpuid2 *g_cached_cpuid = NULL;
+
 int32_t bhv_kvm_setup_cpuid(int32_t kvm_fd, int32_t vcpu_fd, uint32_t vcpu_id, uint32_t num_vcpus) {
     const uint32_t max_entries = 256;
     size_t sz = sizeof(struct kvm_cpuid2) + max_entries * sizeof(struct kvm_cpuid_entry2);
-    struct kvm_cpuid2 *cpuid = (struct kvm_cpuid2 *)calloc(1, sz);
+    if (!g_cached_cpuid) {
+        struct kvm_cpuid2 *tmp = (struct kvm_cpuid2 *)calloc(1, sz);
+        if (!tmp) {
+            errno = ENOMEM;
+            return -1;
+        }
+        tmp->nent = max_entries;
+        if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, tmp) < 0) {
+            int saved = errno;
+            free(tmp);
+            errno = saved;
+            return -1;
+        }
+        g_cached_cpuid = tmp;
+    }
+    struct kvm_cpuid2 *cpuid = (struct kvm_cpuid2 *)malloc(sz);
     if (!cpuid) {
         errno = ENOMEM;
         return -1;
     }
-    cpuid->nent = max_entries;
-    if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) < 0) {
-        int saved = errno;
-        free(cpuid);
-        errno = saved;
-        return -1;
-    }
+    memcpy(cpuid, g_cached_cpuid, sizeof(struct kvm_cpuid2) + g_cached_cpuid->nent * sizeof(struct kvm_cpuid_entry2));
     for (uint32_t i = 0; i < cpuid->nent; i++) {
         struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
         if (e->function == 0x1) {
-            // Set initial APIC ID (bits 31:24) and logical processor count (bits 23:16)
             e->ebx = (e->ebx & 0x0000ffffU) | ((num_vcpus & 0xffU) << 16) | ((vcpu_id & 0xffU) << 24);
-            // Set HYPERVISOR bit (ECX bit 31) and TSC_DEADLINE (ECX bit 24)
-            e->ecx |= (1U << 31);
+            e->ecx |= (1U << 31); // HYPERVISOR
         } else if (e->function == 0xb || e->function == 0x1f) {
             e->edx = vcpu_id;
+        } else if (e->function == 0x8000001eU) {
+            // AMD extended APIC ID
+            e->eax = vcpu_id;
         }
     }
     int ret = ioctl(vcpu_fd, KVM_SET_CPUID2, cpuid);
