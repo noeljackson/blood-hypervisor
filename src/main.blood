@@ -841,6 +841,13 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
     let args = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "--fuzz-self" {
+        return provide { std.Unsafe } {
+            provide { KvmShim } {
+                fuzz_blood_run()
+            }
+        }
+    }
     let .Some(cfg) = parse_args(args.view_of()) else {
         std.sys.Stdio.eprintln("usage: blood-hypervisor --kernel <vmlinux> [--initramfs <cpio.gz>] [--cmdline <str>] [--cpus boot=N,max=N] [--memory size=NM,shared=on|off] [--disk ...] [--vsock cid=N,socket=...] [--fs tag=...,socket=...] [--rng src=/dev/urandom] [--api-socket path=...] [--restore source_url=file://...] [--seccomp true] [--landlock] [--landlock-rules path=...,access=rw]")
         return 2u8

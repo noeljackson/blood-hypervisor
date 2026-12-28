@@ -159,7 +159,7 @@ priv fn VirtioVsock.process_tx(mut vs: VirtioVsock, vm_fd: i32, mem: GuestMem) n
 
 priv fn VirtioVsock.handle_tx_chain(mut vs: VirtioVsock, mem: GuestMem, head: u16) needs { KvmShim } {
     let .Some(hdr_d) = vs.q_tx.read_desc(mem, head) else { return }
-    if hdr_d.len.to_u64() < VSOCK_HDR_LEN || hdr_d.addr + VSOCK_HDR_LEN > mem.size {
+    if hdr_d.len.to_u64() < VSOCK_HDR_LEN || KvmShim.test_gpa_checked(hdr_d.addr, VSOCK_HDR_LEN, mem.size) < 0i32 {
         return
     }
     let dst_cid = KvmShim.ptr_read_u64_le(mem.base, hdr_d.addr + 8u64)
@@ -215,10 +215,13 @@ priv fn VirtioVsock.handle_tx_chain(mut vs: VirtioVsock, mem: GuestMem, head: u1
             let c = vs.conns[idx]
             // Collect payload bytes from chained descriptors (or remainder of hdr_d)
             let rem = payload_len.to_u64()
+            if rem > 65536u64 { rem = 65536u64 }
             if hdr_d.len.to_u64() > VSOCK_HDR_LEN && rem > 0u64 {
                 let take = hdr_d.len.to_u64() - VSOCK_HDR_LEN
                 let n = if take < rem { take } else { rem }
-                if hdr_d.addr + VSOCK_HDR_LEN + n <= mem.size {
+                if hdr_d.addr <= 0xffffffffffffffffu64 - VSOCK_HDR_LEN
+                    && KvmShim.test_gpa_checked(hdr_d.addr + VSOCK_HDR_LEN, n, mem.size) == 0i32
+                {
                     let tmp = std.Vec.zeroed_u8(n)
                     KvmShim.memcpy_from_guest_at(mut tmp.view_of_mut(), mem.base, hdr_d.addr + VSOCK_HDR_LEN, n)
                     let _ = KvmShim.fd_write_all(c.fd, tmp.view_of(), n)
@@ -231,7 +234,7 @@ priv fn VirtioVsock.handle_tx_chain(mut vs: VirtioVsock, mem: GuestMem, head: u1
             while rem > 0u64 && (cur.flags & VRING_DESC_F_NEXT) != 0u16 && steps < 64u32 {
                 let .Some(nxt) = vs.q_tx.read_desc(mem, cur.next) else { break }
                 let n = if nxt.len.to_u64() < rem { nxt.len.to_u64() } else { rem }
-                if n > 0u64 && nxt.addr + n <= mem.size {
+                if n > 0u64 && KvmShim.test_gpa_checked(nxt.addr, n, mem.size) == 0i32 {
                     let tmp = std.Vec.zeroed_u8(n)
                     KvmShim.memcpy_from_guest_at(mut tmp.view_of_mut(), mem.base, nxt.addr, n)
                     let _ = KvmShim.fd_write_all(c.fd, tmp.view_of(), n)
