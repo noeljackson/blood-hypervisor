@@ -82,6 +82,8 @@ Package {
             "bhv_landlock_restrict",
             "bhv_seccomp_install",
             "bhv_getpid",
+            "bhv_open_backing_memfile",
+            "bhv_prewarm_restore_now",
             "bhv_blk_fast_activate",
             "bhv_blk_fast_irq_status",
             "bhv_blk_fast_irq_ack",

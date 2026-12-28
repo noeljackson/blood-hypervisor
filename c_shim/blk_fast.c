@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -32,6 +34,8 @@ typedef struct {
     uint32_t readonly;
     uint8_t *ram;
     uint64_t mem_size;
+    uint8_t *disk_map;
+    uint64_t disk_size;
     uint64_t desc_gpa;
     uint64_t avail_gpa;
     uint64_t used_gpa;
@@ -111,17 +115,35 @@ static uint32_t handle_one_req(bhv_fast_blk_t *b, uint16_t head) {
 
     uint8_t status = 0; // OK
     uint32_t written = 1; // status byte
+    uint64_t file_off = sector * 512ULL;
     if (req_type == VIRTIO_BLK_T_IN) {
         if (niov > 0) {
-            ssize_t n = preadv(b->disk_fd, iov, (int)niov, (off_t)(sector * 512ULL));
-            if (n < 0) status = 1; else written += total_data;
+            if (b->disk_map && file_off + total_data <= b->disk_size) {
+                uint64_t cur = file_off;
+                for (uint32_t i = 0; i < niov; i++) {
+                    memcpy(iov[i].iov_base, b->disk_map + cur, iov[i].iov_len);
+                    cur += iov[i].iov_len;
+                }
+                written += total_data;
+            } else {
+                ssize_t n = preadv(b->disk_fd, iov, (int)niov, (off_t)file_off);
+                if (n < 0) status = 1; else written += total_data;
+            }
         }
     } else if (req_type == VIRTIO_BLK_T_OUT) {
         if (b->readonly) {
             status = 1;
         } else if (niov > 0) {
-            ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)(sector * 512ULL));
-            if (n < 0) status = 1;
+            if (b->disk_map && file_off + total_data <= b->disk_size) {
+                uint64_t cur = file_off;
+                for (uint32_t i = 0; i < niov; i++) {
+                    memcpy(b->disk_map + cur, iov[i].iov_base, iov[i].iov_len);
+                    cur += iov[i].iov_len;
+                }
+            } else {
+                ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
+                if (n < 0) status = 1;
+            }
         }
     } else if (req_type == VIRTIO_BLK_T_FLUSH) {
         if (!b->readonly) {
@@ -243,6 +265,15 @@ int32_t bhv_blk_fast_activate(
     b->readonly = readonly;
     b->ram = ram;
     b->mem_size = mem_size;
+    struct stat st;
+    if (fstat(disk_fd, &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(16ULL * 1024 * 1024 * 1024)) {
+        int prot = readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+        void *dm = mmap(NULL, (size_t)st.st_size, prot, MAP_SHARED, disk_fd, 0);
+        if (dm != MAP_FAILED) {
+            b->disk_map = (uint8_t *)dm;
+            b->disk_size = (uint64_t)st.st_size;
+        }
+    }
     b->desc_gpa = desc_gpa;
     b->avail_gpa = avail_gpa;
     b->used_gpa = used_gpa;

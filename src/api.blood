@@ -167,6 +167,32 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
                 send_http(cfd, "500 Internal Server Error", "[\"Hotplug disk addition not enabled\"]")
             }
         }
+    } else if req.starts_with("PUT /api/v1/vm.restore ") {
+        let .Some(src_url) = extract_json_str(body, "source_url") else {
+            send_http(cfd, "400 Bad Request", "[\"Missing source_url\"]")
+            return
+        }
+        let dir = if src_url.starts_with("file://") {
+            src_url[7u64 .. src_url.len()].clone()
+        } else {
+            src_url
+        }
+        let state_path = "$dir/state.bin"
+        let mem_path = "$dir/memory-ranges"
+        let ok = provide { std.mem.Arena } {
+            let cs = std.ffi.CStr.from_str(state_path) ?? c""
+            let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+            KvmShim.prewarm_restore_now(arg.vm_fd, arg.vcpus, arg.guest_mem.size, cs, cm)
+        }
+        if ok == 0i32 {
+            std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                bus.restore_from_snapshot()
+            }
+            KvmShim.set_paused(0u32)
+            send_http(cfd, "204 No Content", "")
+        } else {
+            send_http(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]")
+        }
     } else if req.starts_with("PUT /api/v1/vm.shutdown ") || req.starts_with("PUT /api/v1/vmm.shutdown ") {
         send_http(cfd, "204 No Content", "")
         KvmShim.request_shutdown()

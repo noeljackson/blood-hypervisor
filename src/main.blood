@@ -12,6 +12,8 @@ struct CliConfig {
     vcpus: u32,
     memory_mib: u64,
     shared_memory: bool,
+    memory_file: Option<str>,
+    prewarm_restore: bool,
     serial_enabled: bool,
     serial_file: Option<str>,
     disks: Vec<DiskSpec>,
@@ -83,6 +85,8 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let vcpus = 1u32
     let memory_mib = 256u64
     let shared_memory = false
+    let memory_file: Option<str> = .None
+    let prewarm_restore = false
     let serial_enabled = true
     let serial_file: Option<str> = .None
     let disks: Vec<DiskSpec> = Vec.new()
@@ -116,7 +120,11 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
             let spec = args[i + 1u64]
             memory_mib = parse_kv_u64(spec, "size") ?? 256u64
             shared_memory = parse_kv_bool(spec, "shared", false)
+            memory_file = parse_kv_str(spec, "file")
             i += 2u64
+        } else if flag == "--prewarm-restore" {
+            prewarm_restore = true
+            i += 1u64
         } else if flag == "--memory-mib" && i + 1u64 < args.len() {
             memory_mib = std.num.parse_u64(args[i + 1u64]) ?? 256u64
             i += 2u64
@@ -181,11 +189,12 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
         }
     }
 
-    if kernel is .None && restore_dir is .None {
+    if kernel is .None && restore_dir is .None && !prewarm_restore {
         return .None
     }
     .Some(CliConfig {
         kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
+        memory_file, prewarm_restore,
         serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, api_socket,
         restore_dir, seccomp_enable, landlock_enable, landlock_rules,
     })
@@ -250,6 +259,7 @@ struct VcpuThreadArg {
     num_vcpus: u32,
     entry_gpa: u64,
     is_restore: bool,
+    prewarm_restore: bool,
     mmap_size: u64,
     guest_mem: GuestMem,
     serial: std.sync.Shared<std.sync.Mutex<Serial16550>>,
@@ -303,7 +313,9 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
         KvmShim.request_shutdown()
         return 0u64
     }
-    if arg.is_restore {
+    if arg.prewarm_restore {
+        // Park immediately at pause barrier until PUT /api/v1/vm.restore populates RAM + vCPU state
+    } else if arg.is_restore {
         if KvmShim.snapshot_apply_vcpu_state(vcpu_fd, arg.vcpu_id) < 0i32 {
             std.sys.Stdio.eprintln("[blood-hypervisor] vCPU ${arg.vcpu_id}: snapshot_apply_vcpu_state failed")
             KvmShim.request_shutdown()
@@ -511,19 +523,29 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let _ = KvmShim.init_vm_x86(vm_fd)?
 
     // Allocate guest RAM:
-    // - On --restore (non-shared): CoW demand-paged MAP_PRIVATE directly over memory-ranges (sub-15ms restore!)
+    // - On --prewarm-restore: defer RAM mmap until PUT /api/v1/vm.restore
+    // - On --restore (non-shared): CoW demand-paged MAP_PRIVATE directly over memory-ranges
+    // - On --memory ...,file=<path>: file-backed MAP_SHARED (enables O(1) FICLONE reflink snapshots!)
     // - On shared=on: memfd + MAP_SHARED
     // - Otherwise: anonymous MAP_PRIVATE + MADV_HUGEPAGE
     let mem_size = cfg.memory_mib * 1024u64 * 1024u64
     let memfd = -1i32
     let used_cow_restore = false
-    let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.restore_dir is .Some(rdir) && !cfg.shared_memory {
+    let ram_ptr_opt: Option<std.ffi.MutPtr<u8>> = if cfg.prewarm_restore {
+        .Some(std.ffi.MutPtr.null())
+    } else if cfg.restore_dir is .Some(rdir) && !cfg.shared_memory {
         used_cow_restore = true
         let mem_path = "$rdir/memory-ranges"
         provide { std.mem.Arena } {
             let cm = std.ffi.CStr.from_str(mem_path) ?? c""
             KvmShim.snapshot_mmap_memory_cow(cm, mem_size)
         }
+    } else if cfg.memory_file is .Some(mf) {
+        memfd = provide { std.mem.Arena } {
+            let cm = std.ffi.CStr.from_str(mf) ?? c""
+            KvmShim.open_backing_memfile(cm, mem_size)?
+        }
+        KvmShim.mmap_fd(memfd, mem_size)
     } else if cfg.shared_memory {
         memfd = KvmShim.create_guest_memfd(mem_size)?
         KvmShim.mmap_fd(memfd, mem_size)
@@ -534,28 +556,34 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         if memfd >= 0i32 { let _ = KvmShim.close(memfd) }
         fail BootError.OutOfMemory
     }
-    defer KvmShim.munmap(ram_ptr, mem_size)
-
-    let low_limit = 0xc0000000u64 // 3 GiB PCI/MMIO hole
-    let low_size = if mem_size <= low_limit { mem_size } else { low_limit }
-    let mem_region0 = KvmUserspaceMemoryRegion {
-        slot: 0u32,
-        flags: 0u32,
-        guest_phys_addr: 0u64,
-        memory_size: low_size,
-        userspace_addr: ram_ptr.raw(),
-    }
-    let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region0)?
-    if mem_size > low_limit {
-        let high_size = mem_size - low_limit
-        let mem_region1 = KvmUserspaceMemoryRegion {
-            slot: 1u32,
-            flags: 0u32,
-            guest_phys_addr: 0x100000000u64,
-            memory_size: high_size,
-            userspace_addr: ram_ptr.raw() + low_limit,
+    defer {
+        if !cfg.prewarm_restore {
+            let _ = KvmShim.munmap(ram_ptr, mem_size)
         }
-        let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
+    }
+
+    if !cfg.prewarm_restore {
+        let low_limit = 0xc0000000u64 // 3 GiB PCI/MMIO hole
+        let low_size = if mem_size <= low_limit { mem_size } else { low_limit }
+        let mem_region0 = KvmUserspaceMemoryRegion {
+            slot: 0u32,
+            flags: 0u32,
+            guest_phys_addr: 0u64,
+            memory_size: low_size,
+            userspace_addr: ram_ptr.raw(),
+        }
+        let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region0)?
+        if mem_size > low_limit {
+            let high_size = mem_size - low_limit
+            let mem_region1 = KvmUserspaceMemoryRegion {
+                slot: 1u32,
+                flags: 0u32,
+                guest_phys_addr: 0x100000000u64,
+                memory_size: high_size,
+                userspace_addr: ram_ptr.raw() + low_limit,
+            }
+            let _ = KvmShim.ioctl_mem_region(vm_fd, KVM_SET_USER_MEMORY_REGION, mem_region1)?
+        }
     }
 
     if cfg.serial_file is .Some(sf) {
@@ -609,7 +637,10 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let is_restore = false
     let num_vcpus = cfg.vcpus
 
-    if cfg.restore_dir is .Some(rdir) {
+    if cfg.prewarm_restore {
+        is_restore = true
+        std.sys.Stdio.eprintln("[blood-hypervisor] Pre-warmed KVM VM ready for PUT /api/v1/vm.restore (vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
+    } else if cfg.restore_dir is .Some(rdir) {
         is_restore = true
         let state_path = "$rdir/state.bin"
         let mem_path = "$rdir/memory-ranges"
@@ -651,6 +682,9 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let mmap_size = KvmShim.ioctl_val(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0u64)?.to_u64()
     KvmShim.vcpu_signals_init(num_vcpus)
     KvmShim.vcpu_fd_clear_all()
+    if cfg.prewarm_restore {
+        KvmShim.set_paused(1u32)
+    }
 
     let serial_shared = std.sync.Shared.new_mutex(Serial16550.new(cfg.serial_enabled))
     defer std.sync.Shared.release_mutex(move serial_shared)
@@ -704,6 +738,7 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
             num_vcpus,
             entry_gpa,
             is_restore,
+            prewarm_restore: cfg.prewarm_restore,
             mmap_size,
             guest_mem,
             serial: serial_shared.share(),
@@ -729,6 +764,7 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
         num_vcpus,
         entry_gpa,
         is_restore,
+        prewarm_restore: cfg.prewarm_restore,
         mmap_size,
         guest_mem,
         serial: serial_shared.share(),

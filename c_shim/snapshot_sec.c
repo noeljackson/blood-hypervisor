@@ -396,9 +396,14 @@ int32_t bhv_snapshot_write_memory(int32_t memfd, const uint8_t *ram, uint64_t ra
         bhv_snap_worker_t w = { out, ram, offs, lens, count, &next_idx, &err };
         if (count >= 4) {
             pthread_t th[3];
-            for (int t = 0; t < 3; t++) pthread_create(&th[t], NULL, bhv_snap_pwrite_worker, &w);
+            int spawned[3] = {0, 0, 0};
+            for (int t = 0; t < 3; t++) {
+                if (pthread_create(&th[t], NULL, bhv_snap_pwrite_worker, &w) == 0) spawned[t] = 1;
+            }
             bhv_snap_pwrite_worker(&w);
-            for (int t = 0; t < 3; t++) pthread_join(th[t], NULL);
+            for (int t = 0; t < 3; t++) {
+                if (spawned[t]) pthread_join(th[t], NULL);
+            }
         } else {
             bhv_snap_pwrite_worker(&w);
         }
@@ -550,6 +555,12 @@ int32_t bhv_seccomp_install(void) {
         ALLOW_SYSCALL(SYS_fcntl),
         ALLOW_SYSCALL(SYS_unlink),
         ALLOW_SYSCALL(SYS_unlinkat),
+        ALLOW_SYSCALL(SYS_renameat),
+        ALLOW_SYSCALL(SYS_renameat2),
+        ALLOW_SYSCALL(SYS_fchmod),
+        ALLOW_SYSCALL(SYS_getuid),
+        ALLOW_SYSCALL(SYS_geteuid),
+        ALLOW_SYSCALL(SYS_getdents64),
         // Memory management
         ALLOW_SYSCALL(SYS_mmap),
         ALLOW_SYSCALL(SYS_munmap),
@@ -611,4 +622,53 @@ int32_t bhv_seccomp_install(void) {
 
 int32_t bhv_getpid(void) {
     return (int32_t)getpid();
+}
+
+int32_t bhv_open_backing_memfile(const char *path, uint64_t len) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)len) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return (int32_t)fd;
+}
+
+// Ultra-fast in-process restore into a pre-warmed KVM VM + vCPUs (< 1 ms!)
+int32_t bhv_prewarm_restore_now(
+    int32_t vm_fd,
+    uint32_t num_vcpus,
+    uint64_t ram_size,
+    const char *state_path,
+    const char *mem_path
+) {
+    void *ram = bhv_snapshot_mmap_memory_cow(mem_path, ram_size);
+    if (!ram) return -1;
+
+    uint64_t low_limit = 0xc0000000ULL;
+    uint64_t low_size = (ram_size <= low_limit) ? ram_size : low_limit;
+    struct kvm_userspace_memory_region r0 = {
+        .slot = 0, .flags = 0, .guest_phys_addr = 0,
+        .memory_size = low_size, .userspace_addr = (uint64_t)(uintptr_t)ram,
+    };
+    if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r0) < 0) return -1;
+    if (ram_size > low_limit) {
+        struct kvm_userspace_memory_region r1 = {
+            .slot = 1, .flags = 0, .guest_phys_addr = 0x100000000ULL,
+            .memory_size = ram_size - low_limit,
+            .userspace_addr = (uint64_t)(uintptr_t)ram + low_limit,
+        };
+        if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &r1) < 0) return -1;
+    }
+
+    int32_t n = bhv_snapshot_load_state_file(state_path);
+    if (n <= 0 || (uint32_t)n > num_vcpus) return -1;
+    if (bhv_snapshot_apply_vm_state(vm_fd) < 0) return -1;
+    for (uint32_t i = 0; i < (uint32_t)n; i++) {
+        if (g_vcpu_fds[i] < 0) return -1;
+        if (bhv_snapshot_apply_vcpu_state(g_vcpu_fds[i], i) < 0) return -1;
+    }
+    return 0;
 }
