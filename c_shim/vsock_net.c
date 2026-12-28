@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/kvm.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -206,4 +207,52 @@ int32_t bhv_poll_fds(const int32_t *fds, uint32_t count, int32_t timeout_ms) {
     }
     int r = poll(pfds, count, timeout_ms);
     return (r < 0) ? 0 : (int32_t)r;
+}
+
+// Zygote fork server: accepts "<snap_dir> <api_sock>\n" on a Unix socket, forks a fresh
+// isolated child PID (skipping execve + ld-linux + libc init), replies "OK <child_pid>\n",
+// and returns >0 in the child with out_buf populated.
+int32_t bhv_zygote_wait_and_fork(const char *zygote_sock, uint8_t *out_buf, uint64_t out_cap) {
+    signal(SIGCHLD, SIG_IGN);
+    int lfd = bhv_unix_listen(zygote_sock);
+    if (lfd < 0) return -1;
+    int fl = fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(lfd, F_SETFL, fl & ~O_NONBLOCK);
+    for (;;) {
+        int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            close(lfd);
+            return -1;
+        }
+        char line[1024];
+        ssize_t n = read(cfd, line, sizeof(line) - 1);
+        if (n <= 0) {
+            close(cfd);
+            continue;
+        }
+        line[n] = '\0';
+        pid_t pid = fork();
+        if (pid < 0) {
+            const char *err = "ERR fork\n";
+            ssize_t w = write(cfd, err, strlen(err));
+            (void)w;
+            close(cfd);
+            continue;
+        }
+        if (pid == 0) {
+            close(cfd);
+            close(lfd);
+            size_t len = (size_t)n;
+            if (len >= out_cap) len = (size_t)out_cap - 1;
+            memcpy(out_buf, line, len);
+            out_buf[len] = 0;
+            return (int32_t)len;
+        }
+        char ok[64];
+        int k = snprintf(ok, sizeof(ok), "OK %d\n", (int)pid);
+        ssize_t w = write(cfd, ok, (size_t)k);
+        (void)w;
+        close(cfd);
+    }
 }

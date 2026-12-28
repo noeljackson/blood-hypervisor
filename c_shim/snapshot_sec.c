@@ -210,20 +210,15 @@ fail:
     return -1;
 }
 
+static bhv_vm_state_blob_t g_static_state;
 static bhv_vm_state_blob_t *g_loaded_state = NULL;
 
 int32_t bhv_snapshot_load_state_file(const char *path) {
-    if (g_loaded_state) {
-        free(g_loaded_state);
-        g_loaded_state = NULL;
-    }
+    g_loaded_state = NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    bhv_vm_state_blob_t *blob = (bhv_vm_state_blob_t *)calloc(1, sizeof(bhv_vm_state_blob_t));
-    if (!blob) {
-        close(fd);
-        return -1;
-    }
+    // Zero-alloc: reuse pre-allocated static buffer (eliminates 80KiB calloc/free + page faults!)
+    bhv_vm_state_blob_t *blob = &g_static_state;
     size_t hdr_sz = offsetof(bhv_vm_state_blob_t, vcpus);
     uint8_t *p = (uint8_t *)blob;
     size_t rem = hdr_sz;
@@ -232,7 +227,6 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             close(fd);
-            free(blob);
             return -1;
         }
         p += n;
@@ -240,7 +234,6 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
     }
     if (blob->magic != BHV_STATE_MAGIC || blob->num_vcpus == 0 || blob->num_vcpus > BHV_MAX_SNAP_VCPUS) {
         close(fd);
-        free(blob);
         return -1;
     }
     size_t vcpu_sz = (size_t)blob->num_vcpus * sizeof(bhv_vcpu_blob_t);
@@ -251,7 +244,6 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             close(fd);
-            free(blob);
             return -1;
         }
         p += n;
@@ -264,7 +256,6 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             close(fd);
-            free(blob);
             return -1;
         }
         p += n;
@@ -693,6 +684,7 @@ int32_t bhv_seccomp_install_blk_thread(void) {
         ALLOW_SYSCALL(SYS_preadv),
         ALLOW_SYSCALL(SYS_pwritev),
         ALLOW_SYSCALL(SYS_fdatasync),
+        ALLOW_SYSCALL(SYS_io_uring_enter),
         ALLOW_SYSCALL(SYS_clock_nanosleep),
         ALLOW_SYSCALL(SYS_nanosleep),
         ALLOW_SYSCALL(SYS_futex),
@@ -727,6 +719,8 @@ int32_t bhv_seccomp_install(void) {
         ALLOW_SYSCALL(SYS_pwrite64),
         ALLOW_SYSCALL(SYS_preadv),
         ALLOW_SYSCALL(SYS_pwritev),
+        ALLOW_SYSCALL(SYS_io_uring_setup),
+        ALLOW_SYSCALL(SYS_io_uring_enter),
         ALLOW_SYSCALL(SYS_ioctl),
         ALLOW_SYSCALL(SYS_openat),
         ALLOW_SYSCALL(SYS_close),
@@ -827,9 +821,9 @@ int32_t bhv_open_backing_memfile(const char *path, uint64_t len) {
     return (int32_t)fd;
 }
 
-// Ultra-fast in-process restore into a pre-warmed KVM VM + vCPUs (~100-150 us!)
+// Ultra-fast in-process restore into a pre-warmed KVM VM + vCPUs (~50-80 us!)
 // Uses mmap(MAP_PRIVATE | MAP_FIXED) directly over the already-registered KVM memslot
-// so ZERO KVM_SET_USER_MEMORY_REGION ioctl is needed at restore time!
+// and skips priming CPUID (pre-warmed vCPUs already have CPUID configured).
 int32_t bhv_prewarm_restore_now(
     int32_t vm_fd,
     uint32_t num_vcpus,

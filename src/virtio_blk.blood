@@ -393,6 +393,7 @@ priv fn handle_fast_req_blood(
         }
     } else if req_type == VIRTIO_BLK_T_FLUSH {
         if !readonly {
+            let _ = KvmShim.blk_batch_flush(slot)
             if KvmShim.fdatasync(disk_fd) < 0i32 { status = VIRTIO_BLK_S_IOERR }
         }
     } else if req_type == VIRTIO_BLK_T_GET_ID {
@@ -485,6 +486,7 @@ pub fn blk_worker_loop(arg: BlkWorkerArg) -> u64 needs { KvmShim } {
             did = true
         }
         if did {
+            let _ = KvmShim.blk_batch_flush(arg.slot)
             KvmShim.blk_slot_set_indices(arg.slot, na, nu)
             KvmShim.atomic_store_u16_rel_at(arg.guest_mem.base, used_gpa + 2u64, nu)
             // VIRTIO_RING_F_EVENT_IDX: only raise IRQ if used_idx crossed guest's used_event

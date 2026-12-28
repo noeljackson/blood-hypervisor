@@ -14,6 +14,7 @@ struct CliConfig {
     shared_memory: bool,
     memory_file: Option<str>,
     prewarm_restore: bool,
+    zygote_socket: Option<str>,
     serial_enabled: bool,
     serial_file: Option<str>,
     disks: Vec<DiskSpec>,
@@ -87,6 +88,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let shared_memory = false
     let memory_file: Option<str> = .None
     let prewarm_restore = false
+    let zygote_socket: Option<str> = .None
     let serial_enabled = true
     let serial_file: Option<str> = .None
     let disks: Vec<DiskSpec> = Vec.new()
@@ -184,17 +186,20 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
                 landlock_rules.push(LandlockRule { path: p, allow_write: rw })
             }
             i += 2u64
+        } else if args[i] == "--zygote" && i + 1u64 < args.len() {
+            zygote_socket = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else {
             i += 1u64
         }
     }
 
-    if kernel is .None && restore_dir is .None && !prewarm_restore {
+    if kernel is .None && restore_dir is .None && !prewarm_restore && zygote_socket is .None {
         return .None
     }
     .Some(CliConfig {
         kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
-        memory_file, prewarm_restore,
+        memory_file, prewarm_restore, zygote_socket,
         serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, api_socket,
         restore_dir, seccomp_enable, landlock_enable, landlock_rules,
     })
@@ -508,7 +513,7 @@ priv fn apply_confinement(cfg: CliConfig) -> () needs { std.sys.Stdio, KvmShim }
     }
 }
 
-priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.Unsafe, KvmShim } fails { std.os.Errno, std.sys.IoError, BootError, MemError } {
+priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.Unsafe, KvmShim } fails { std.os.Errno, std.sys.IoError, BootError, MemError } {
     assert_kvm_abi_sizes()
 
     let kvm_fd = KvmShim.open_rw(c"/dev/kvm")?
@@ -516,6 +521,25 @@ priv fn run_vm(cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.
 
     let api_ver = KvmShim.ioctl_val(kvm_fd, KVM_GET_API_VERSION, 0u64)?
     assert api_ver == 12i32
+
+    // Optional --zygote <socket>: stay hot past execve + ld-linux + open(/dev/kvm),
+    // fork a fresh isolated PID per restore request ("<snap_dir> <api_sock>\n").
+    if cfg.zygote_socket is .Some(zsock) {
+        let line_buf = [0u8; 1024]
+        let n = provide { std.mem.Arena } {
+            let cz = std.ffi.CStr.from_str(zsock) ?? c""
+            KvmShim.zygote_wait_and_fork(cz, mut line_buf, 1024u64)
+        }
+        if n <= 0i32 { return }
+        let raw = std.text.from_utf8_lossy(line_buf[0u64 .. n.to_u64()])
+        let trimmed = raw.trim()
+        let parts: Vec<str> = Vec.new()
+        for tok in std.text.split_views(trimmed, " ") {
+            if tok.len() > 0u64 { parts.push(tok.to_owned()) }
+        }
+        if parts.len() >= 1u64 { cfg.restore_dir = .Some(parts[0u64].clone()) }
+        if parts.len() >= 2u64 { cfg.api_socket = .Some(parts[1u64].clone()) }
+    }
 
     let vm_fd = KvmShim.ioctl_val(kvm_fd, KVM_CREATE_VM, 0u64)?
     defer KvmShim.close(vm_fd)
@@ -821,7 +845,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Thre
     provide { std.Unsafe } {
         provide { KvmShim } {
             try {
-                run_vm(cfg)?
+                run_vm(mut cfg)?
                 0u8
             } catch {
                 std.os.Errno { code } => {

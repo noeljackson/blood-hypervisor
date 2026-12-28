@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/io_uring.h>
 #include <linux/kvm.h>
 #include <poll.h>
 #include <stdatomic.h>
@@ -9,10 +10,12 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #define BHV_MAX_FAST_BLK 16
+#define BHV_URING_ENTRIES 128
 
 // Thin OS/KVM syscall + atomic slot shim for the Blood virtio-blk worker thread.
 // All virtio-blk protocol logic, descriptor walking, INDIRECT_DESC parsing, and
@@ -34,6 +37,18 @@ typedef struct {
     _Atomic uint16_t next_avail;
     _Atomic uint16_t next_used;
     _Atomic uint32_t irq_status;
+    // Batched io_uring submission ring (zero external liburing dependency)
+    int32_t uring_fd;
+    uint32_t sq_mask;
+    uint32_t cq_mask;
+    uint32_t *sq_tail;
+    uint32_t *sq_array;
+    uint32_t *cq_head;
+    uint32_t *cq_tail;
+    struct io_uring_sqe *sqes;
+    struct io_uring_cqe *cqes;
+    uint32_t uring_pending;
+    struct iovec batch_iovs[BHV_URING_ENTRIES][16];
 } bhv_fast_blk_t;
 
 static bhv_fast_blk_t g_fast_blk[BHV_MAX_FAST_BLK];
@@ -130,6 +145,34 @@ int32_t bhv_blk_fast_activate(
     b->avail_gpa = avail_gpa;
     b->used_gpa = used_gpa;
     b->qsize = qsize;
+    b->uring_fd = -1;
+    b->uring_pending = 0;
+    // Try to initialize a 128-entry io_uring ring for batched high-QD async writes
+    struct io_uring_params up;
+    memset(&up, 0, sizeof(up));
+    int ufd = (int)syscall(SYS_io_uring_setup, BHV_URING_ENTRIES, &up);
+    if (ufd >= 0) {
+        size_t sq_sz = up.sq_off.array + up.sq_entries * sizeof(uint32_t);
+        size_t cq_sz = up.cq_off.cqes + up.cq_entries * sizeof(struct io_uring_cqe);
+        size_t ring_sz = (sq_sz > cq_sz) ? sq_sz : cq_sz;
+        void *sq_ptr = mmap(NULL, ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ufd, IORING_OFF_SQ_RING);
+        void *sqes = mmap(NULL, up.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ufd, IORING_OFF_SQES);
+        if (sq_ptr != MAP_FAILED && sqes != MAP_FAILED) {
+            b->uring_fd = ufd;
+            b->sq_mask = *(uint32_t *)((uint8_t *)sq_ptr + up.sq_off.ring_mask);
+            b->cq_mask = *(uint32_t *)((uint8_t *)sq_ptr + up.cq_off.ring_mask);
+            b->sq_tail = (uint32_t *)((uint8_t *)sq_ptr + up.sq_off.tail);
+            b->sq_array = (uint32_t *)((uint8_t *)sq_ptr + up.sq_off.array);
+            b->cq_head = (uint32_t *)((uint8_t *)sq_ptr + up.cq_off.head);
+            b->cq_tail = (uint32_t *)((uint8_t *)sq_ptr + up.cq_off.tail);
+            b->cqes = (struct io_uring_cqe *)((uint8_t *)sq_ptr + up.cq_off.cqes);
+            b->sqes = (struct io_uring_sqe *)sqes;
+        } else {
+            if (sq_ptr != MAP_FAILED) munmap(sq_ptr, ring_sz);
+            if (sqes != MAP_FAILED) munmap(sqes, up.sq_entries * sizeof(struct io_uring_sqe));
+            close(ufd);
+        }
+    }
     atomic_store_explicit(&b->next_avail, next_avail, memory_order_release);
     atomic_store_explicit(&b->next_used, next_used, memory_order_release);
     atomic_store_explicit(&b->irq_status, 0, memory_order_release);
@@ -183,6 +226,8 @@ int32_t bhv_blk_read_guest(const uint8_t *ram, uint64_t mem_size, uint64_t gpa, 
     return 0;
 }
 
+int32_t bhv_blk_batch_flush(uint32_t slot);
+
 int32_t bhv_blk_do_io(
     uint32_t slot, uint8_t *ram, uint64_t mem_size,
     const uint64_t *gpas, const uint32_t *lens, uint32_t count,
@@ -209,9 +254,28 @@ int32_t bhv_blk_do_io(
     if (file_off > b->disk_size || total > b->disk_size - file_off) return -1;
     if (is_write) {
         if (b->readonly) return -1;
+        // If io_uring is active and request fits in batch_iovs, enqueue an async WRITEV SQE!
+        if (b->uring_fd >= 0 && niov <= 16 && b->uring_pending < (BHV_URING_ENTRIES - 1)) {
+            uint32_t slot_idx = b->uring_pending;
+            memcpy(b->batch_iovs[slot_idx], iov, niov * sizeof(struct iovec));
+            uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)b->sq_tail, memory_order_relaxed);
+            uint32_t idx = tail & b->sq_mask;
+            struct io_uring_sqe *sqe = &b->sqes[idx];
+            memset(sqe, 0, sizeof(*sqe));
+            sqe->opcode = IORING_OP_WRITEV;
+            sqe->fd = b->disk_fd;
+            sqe->off = file_off;
+            sqe->addr = (uint64_t)(uintptr_t)b->batch_iovs[slot_idx];
+            sqe->len = niov;
+            b->sq_array[idx] = idx;
+            atomic_store_explicit((_Atomic uint32_t *)b->sq_tail, tail + 1, memory_order_release);
+            b->uring_pending++;
+            return 0;
+        }
         ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
         return (n < 0) ? -1 : 0;
     } else {
+        if (b->uring_pending > 0) (void)bhv_blk_batch_flush(slot);
         if (b->disk_map) {
             uint64_t cur = file_off;
             for (uint32_t i = 0; i < niov; i++) {
@@ -223,6 +287,25 @@ int32_t bhv_blk_do_io(
         ssize_t n = preadv(b->disk_fd, iov, (int)niov, (off_t)file_off);
         return (n < 0) ? -1 : 0;
     }
+}
+
+int32_t bhv_blk_batch_flush(uint32_t slot) {
+    if (slot >= BHV_MAX_FAST_BLK) return 0;
+    bhv_fast_blk_t *b = &g_fast_blk[slot];
+    uint32_t pending = b->uring_pending;
+    if (b->uring_fd < 0 || pending == 0) return 0;
+    b->uring_pending = 0;
+    long r = syscall(SYS_io_uring_enter, b->uring_fd, pending, pending, IORING_ENTER_GETEVENTS, NULL, 0);
+    if (r < 0) return -1;
+    uint32_t head = atomic_load_explicit((_Atomic uint32_t *)b->cq_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)b->cq_tail, memory_order_acquire);
+    int32_t err = 0;
+    while (head != tail) {
+        if (b->cqes[head & b->cq_mask].res < 0) err = -1;
+        head++;
+    }
+    atomic_store_explicit((_Atomic uint32_t *)b->cq_head, head, memory_order_release);
+    return err;
 }
 
 void bhv_blk_slot_set_indices(uint32_t slot, uint16_t next_avail, uint16_t next_used) {
