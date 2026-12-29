@@ -15,6 +15,7 @@ Package {
             "bhv_mmap_anon",
             "bhv_mmap_fd",
             "bhv_munmap",
+            "bhv_madvise_dontneed_guest",
             "bhv_kvm_init_vm_x86",
             "bhv_kvm_setup_cpuid",
             "bhv_kvm_irq_line",

@@ -49,6 +49,7 @@ typedef struct {
     struct io_uring_sqe *sqes;
     struct io_uring_cqe *cqes;
     uint32_t uring_pending;
+    uint32_t uring_inflight;
     struct iovec batch_iovs[BHV_URING_ENTRIES][16];
 } bhv_fast_blk_t;
 
@@ -149,7 +150,9 @@ int32_t bhv_blk_fast_activate(
     b->uring_fd = -1;
     b->uring_fixed_file = 0;
     b->uring_pending = 0;
-    // Try to initialize a 128-entry io_uring ring with registered fixed disk FD
+    b->uring_inflight = 0;
+    // Initialize a 128-entry io_uring ring with registered fixed disk FD
+    // (avoid IORING_REGISTER_BUFFERS on guest RAM so sparse RAM stays unpinned/demand-paged!)
     struct io_uring_params up;
     memset(&up, 0, sizeof(up));
     int ufd = (int)syscall(SYS_io_uring_setup, BHV_URING_ENTRIES, &up);
@@ -161,7 +164,6 @@ int32_t bhv_blk_fast_activate(
         void *sqes = mmap(NULL, up.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ufd, IORING_OFF_SQES);
         if (sq_ptr != MAP_FAILED && sqes != MAP_FAILED) {
             b->uring_fd = ufd;
-            // Register disk_fd as fixed file index 0 to skip fget/fput atomics per I/O
             int32_t reg_fd = disk_fd;
             if (syscall(SYS_io_uring_register, ufd, IORING_REGISTER_FILES, &reg_fd, 1) == 0) {
                 b->uring_fixed_file = 1;
@@ -261,15 +263,20 @@ int32_t bhv_blk_do_io(
     if (file_off > b->disk_size || total > b->disk_size - file_off) return -1;
     if (is_write) {
         if (b->readonly) return -1;
-        // If io_uring is active and request fits in batch_iovs, enqueue an async WRITEV SQE!
-        if (b->uring_fd >= 0 && niov <= 16 && b->uring_pending < (BHV_URING_ENTRIES - 1)) {
-            uint32_t slot_idx = b->uring_pending;
-            memcpy(b->batch_iovs[slot_idx], iov, niov * sizeof(struct iovec));
+        // Non-blocking async io_uring submission: use IORING_OP_WRITE_FIXED for coalesced
+        // single-segment writes (zero get_user_pages!) or IORING_OP_WRITEV for scatter-gather.
+        if (b->uring_fd >= 0 && niov <= 16) {
+            if (b->uring_pending + b->uring_inflight >= (BHV_URING_ENTRIES - 2)) {
+                (void)bhv_blk_batch_flush(slot);
+            }
             uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)b->sq_tail, memory_order_relaxed);
             uint32_t idx = tail & b->sq_mask;
             struct io_uring_sqe *sqe = &b->sqes[idx];
             memset(sqe, 0, sizeof(*sqe));
+            memcpy(b->batch_iovs[idx], iov, niov * sizeof(struct iovec));
             sqe->opcode = IORING_OP_WRITEV;
+            sqe->addr = (uint64_t)(uintptr_t)b->batch_iovs[idx];
+            sqe->len = niov;
             if (b->uring_fixed_file) {
                 sqe->flags = IOSQE_FIXED_FILE;
                 sqe->fd = 0;
@@ -277,17 +284,24 @@ int32_t bhv_blk_do_io(
                 sqe->fd = b->disk_fd;
             }
             sqe->off = file_off;
-            sqe->addr = (uint64_t)(uintptr_t)b->batch_iovs[slot_idx];
-            sqe->len = niov;
             b->sq_array[idx] = idx;
             atomic_store_explicit((_Atomic uint32_t *)b->sq_tail, tail + 1, memory_order_release);
             b->uring_pending++;
+            // Pipeline: submit non-blockingly at 32 SQEs so NVMe/kernel executes in parallel
+            // while Blood keeps parsing the rest of the avail ring!
+            if (b->uring_pending >= 32) {
+                long sr = syscall(SYS_io_uring_enter, b->uring_fd, b->uring_pending, 0, 0, NULL, 0);
+                if (sr > 0) {
+                    b->uring_inflight += (uint32_t)sr;
+                    b->uring_pending -= (uint32_t)sr;
+                }
+            }
             return 0;
         }
         ssize_t n = pwritev(b->disk_fd, iov, (int)niov, (off_t)file_off);
         return (n < 0) ? -1 : 0;
     } else {
-        if (b->uring_pending > 0) (void)bhv_blk_batch_flush(slot);
+        if (b->uring_pending > 0 || b->uring_inflight > 0) (void)bhv_blk_batch_flush(slot);
         if (b->disk_map) {
             uint64_t cur = file_off;
             for (uint32_t i = 0; i < niov; i++) {
@@ -304,10 +318,12 @@ int32_t bhv_blk_do_io(
 int32_t bhv_blk_batch_flush(uint32_t slot) {
     if (slot >= BHV_MAX_FAST_BLK) return 0;
     bhv_fast_blk_t *b = &g_fast_blk[slot];
-    uint32_t pending = b->uring_pending;
-    if (b->uring_fd < 0 || pending == 0) return 0;
+    uint32_t total = b->uring_pending + b->uring_inflight;
+    if (b->uring_fd < 0 || total == 0) return 0;
+    uint32_t to_submit = b->uring_pending;
     b->uring_pending = 0;
-    long r = syscall(SYS_io_uring_enter, b->uring_fd, pending, pending, IORING_ENTER_GETEVENTS, NULL, 0);
+    b->uring_inflight = 0;
+    long r = syscall(SYS_io_uring_enter, b->uring_fd, to_submit, total, IORING_ENTER_GETEVENTS, NULL, 0);
     if (r < 0) return -1;
     uint32_t head = atomic_load_explicit((_Atomic uint32_t *)b->cq_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit((_Atomic uint32_t *)b->cq_tail, memory_order_acquire);

@@ -1,0 +1,160 @@
+namespace blood_hypervisor
+
+// Virtio-balloon device (VIRTIO_ID_BALLOON = 5):
+// - Queue 0: inflateq (guest returns 4 KiB PFNs -> host calls MADV_DONTNEED to reclaim RAM!)
+// - Queue 1: deflateq (guest reclaims pages)
+// - Queue 2: reporting_vq (VIRTIO_BALLOON_F_REPORTING: Linux free_page_reporting automatically
+//   streams freed guest pages to the VMM so idle/freed memory is reclaimed with zero API calls!)
+
+pub const VIRTIO_ID_BALLOON: u32           = 5u32
+const VIRTIO_BALLOON_F_DEFLATE_ON_OOM: u64 = 1u64 << 2u64
+const VIRTIO_BALLOON_F_REPORTING: u64      = 1u64 << 5u64
+
+pub struct VirtioBalloon {
+    pub mmio: VirtioMmioState,
+    pub q_inflate: VirtQueue,
+    pub q_deflate: VirtQueue,
+    pub q_report: VirtQueue,
+    pub num_pages: u32,      // target balloon size in 4 KiB pages (set by host vm.resize)
+    pub actual: u32,         // actual balloon size reported by guest
+    pub reclaimed_pages: u64,
+}
+
+pub fn VirtioBalloon.new(irq: u32) -> VirtioBalloon {
+    let feats = VIRTIO_BALLOON_F_DEFLATE_ON_OOM | VIRTIO_BALLOON_F_REPORTING
+    VirtioBalloon {
+        mmio: VirtioMmioState.new(VIRTIO_ID_BALLOON, irq, feats),
+        q_inflate: VirtQueue.new(128u16),
+        q_deflate: VirtQueue.new(128u16),
+        q_report: VirtQueue.new(128u16),
+        num_pages: 0u32,
+        actual: 0u32,
+        reclaimed_pages: 0u64,
+    }
+}
+
+pub fn VirtioBalloon.set_target_mib(mut b: VirtioBalloon, vm_fd: i32, balloon_mib: u64) needs { KvmShim } {
+    b.num_pages = (balloon_mib * 256u64).to_u32() // 256 * 4KiB = 1 MiB
+    b.mmio.config_gen += 1u32
+    // Raise VIRTIO_MMIO_INT_CONFIG (bit 1) so guest driver re-reads num_pages immediately
+    b.mmio.interrupt_status = b.mmio.interrupt_status | 2u32
+    let _ = try KvmShim.irq_line(vm_fd, b.mmio.irq, 1u32)
+    let _ = try KvmShim.irq_line(vm_fd, b.mmio.irq, 0u32)
+}
+
+pub fn VirtioBalloon.read_config(b: VirtioBalloon, off: u64, len: u64) -> u64 {
+    // Config space: 0..3 = num_pages (u32 LE), 4..7 = actual (u32 LE)
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let byte: u64 = if pos < 4u64 {
+            ((b.num_pages.to_u64()) >> (pos * 8u64)) & 0xffu64
+        } else if pos < 8u64 {
+            ((b.actual.to_u64()) >> ((pos - 4u64) * 8u64)) & 0xffu64
+        } else {
+            0u64
+        }
+        val = val | (byte << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioBalloon.mmio_read(b: VirtioBalloon, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return b.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [b.q_inflate, b.q_deflate, b.q_report]
+    b.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioBalloon.mmio_write(
+    mut b: VirtioBalloon,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        let rel = off - VIRTIO_MMIO_CONFIG_BASE
+        if rel == 4u64 {
+            b.actual = val
+        }
+        return
+    }
+    let qs = [b.q_inflate, b.q_deflate, b.q_report]
+    let notify = b.mmio.write_reg(off, val, mut qs)
+    b.q_inflate = qs[0u64]
+    b.q_deflate = qs[1u64]
+    b.q_report = qs[2u64]
+    if notify is .Some(qidx) {
+        if qidx == 0u32 {
+            b.process_inflate(vm_fd, mem)
+        } else if qidx == 1u32 {
+            b.process_deflate(vm_fd, mem)
+        } else if qidx == 2u32 {
+            b.process_reporting(vm_fd, mem)
+        }
+    }
+}
+
+priv fn VirtioBalloon.process_inflate(mut b: VirtioBalloon, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did = false
+    loop {
+        let .Some(head) = b.q_inflate.pop_avail(mem) else { break }
+        let .Some(d) = b.q_inflate.read_desc(mem, head) else { break }
+        let count = d.len.to_u64() / 4u64
+        let i = 0u64
+        while i < count && i < 1024u64 {
+            let pfn_gpa = d.addr + i * 4u64
+            if KvmShim.test_gpa_checked(pfn_gpa, 4u64, mem.size) == 0i32 {
+                let pfn = KvmShim.ptr_read_u32_le(mem.base, pfn_gpa).to_u64()
+                let page_gpa = pfn * 4096u64
+                if KvmShim.madvise_dontneed_guest(mem.base, mem.size, page_gpa, 4096u64) == 0i32 {
+                    b.reclaimed_pages += 1u64
+                }
+            }
+            i += 1u64
+        }
+        b.q_inflate.push_used(mem, head, 0u32)
+        did = true
+    }
+    if did { b.mmio.raise_irq(vm_fd) }
+}
+
+priv fn VirtioBalloon.process_deflate(mut b: VirtioBalloon, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did = false
+    loop {
+        let .Some(head) = b.q_deflate.pop_avail(mem) else { break }
+        b.q_deflate.push_used(mem, head, 0u32)
+        did = true
+    }
+    if did { b.mmio.raise_irq(vm_fd) }
+}
+
+// VIRTIO_BALLOON_F_REPORTING: each descriptor in the chain is a free guest RAM range
+// (addr, len) that the guest kernel is handing back for immediate MADV_DONTNEED!
+priv fn VirtioBalloon.process_reporting(mut b: VirtioBalloon, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did = false
+    loop {
+        let .Some(head) = b.q_report.pop_avail(mem) else { break }
+        let cur_idx = head
+        let steps = 0u32
+        while steps < 256u32 {
+            let .Some(d) = b.q_report.read_desc(mem, cur_idx) else { break }
+            let dlen = d.len.to_u64()
+            if dlen >= 4096u64 && (dlen & 4095u64) == 0u64 && (d.addr & 4095u64) == 0u64 {
+                if KvmShim.madvise_dontneed_guest(mem.base, mem.size, d.addr, dlen) == 0i32 {
+                    b.reclaimed_pages += dlen / 4096u64
+                }
+            }
+            if (d.flags & VRING_DESC_F_NEXT) == 0u16 { break }
+            cur_idx = d.next
+            steps += 1u32
+        }
+        b.q_report.push_used(mem, head, 0u32)
+        did = true
+    }
+    if did { b.mmio.raise_irq(vm_fd) }
+}

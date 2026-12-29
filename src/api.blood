@@ -211,6 +211,26 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
             } else {
                 send_http(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]", keep_alive)
             }
+        } else if req.starts_with("PUT /api/v1/vm.resize ") {
+            // Dynamically inflate/deflate virtio-balloon via {"balloon_mib": "<N>"}
+            let target_mib = match extract_json_str(body, "balloon_mib") {
+                .Some(s) => (try std.num.parse_u64(s)).ok() ?? 0u64,
+                .None => 0u64,
+            }
+            let resized = false
+            std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                if bus.balloon is .Some(b) {
+                    let bal = b
+                    bal.set_target_mib(arg.vm_fd, target_mib)
+                    bus.balloon = .Some(bal)
+                    resized = true
+                }
+            }
+            if resized {
+                send_http(cfd, "204 No Content", "", keep_alive)
+            } else {
+                send_http(cfd, "500 Internal Server Error", "[\"Balloon device not enabled\"]", keep_alive)
+            }
         } else if req.starts_with("PUT /api/v1/vm.shutdown ") || req.starts_with("PUT /api/v1/vmm.shutdown ") {
             send_http(cfd, "204 No Content", "", false)
             KvmShim.request_shutdown()

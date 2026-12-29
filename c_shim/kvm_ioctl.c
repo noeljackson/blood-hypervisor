@@ -66,6 +66,18 @@ int32_t bhv_munmap(void *addr, uint64_t len) {
     return (int32_t)munmap(addr, (size_t)len);
 }
 
+// Reclaim guest RAM pages back to the host OS (virtio-balloon inflate / free-page reporting).
+// Rejects PCI/MMIO hole GPAs and uint64 wraparound; requires page-aligned len.
+int32_t bhv_madvise_dontneed_guest(uint8_t *ram, uint64_t mem_size, uint64_t gpa, uint64_t len) {
+    if (!ram || len == 0 || (len & 4095ULL) != 0 || (gpa & 4095ULL) != 0) return -1;
+    if (len > mem_size || gpa > UINT64_MAX - len) return -1;
+    if (gpa >= 0xc0000000ULL && gpa < 0x100000000ULL) return -1;
+    if (gpa < 0xc0000000ULL && gpa + len > 0xc0000000ULL) return -1;
+    uint64_t off = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+    if (off > mem_size || len > mem_size - off) return -1;
+    return (int32_t)madvise(ram + off, (size_t)len, MADV_DONTNEED);
+}
+
 int32_t bhv_kvm_init_vm_x86(int32_t vm_fd) {
     // 64-bit PVH/long-mode Linux 7.4 uses kvm-clock + LAPIC/IOAPIC (no legacy 8254 PIT or real-mode TSS).
     // Skipping TSS/IDENTITY_MAP/PIT2 saves ~130us on every cold boot/restore and avoids SRCU tail spikes!

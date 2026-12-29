@@ -103,6 +103,7 @@ pub shareable extern service KvmShim {
     fn mmap_anon(len: u64) -> Option<std.ffi.MutPtr<u8>> = "bhv_mmap_anon"
     fn mmap_fd(fd: i32, len: u64) -> Option<std.ffi.MutPtr<u8>> = "bhv_mmap_fd"
     fn munmap(addr: std.ffi.MutPtr<u8>, len: u64) -> i32 = "bhv_munmap"
+    fn madvise_dontneed_guest(ram: std.ffi.MutPtr<u8>, mem_size: u64, gpa: u64, len: u64) -> i32 = "bhv_madvise_dontneed_guest"
     fn init_vm_x86(vm_fd: i32) -> i32 fails { std.os.Errno } = "bhv_kvm_init_vm_x86"
     fn setup_cpuid(kvm_fd: i32, vcpu_fd: i32, vcpu_id: u32, num_vcpus: u32) -> i32 fails { std.os.Errno } = "bhv_kvm_setup_cpuid"
     fn irq_line(vm_fd: i32, irq: u32, level: u32) -> i32 fails { std.os.Errno } = "bhv_kvm_irq_line"

@@ -5,6 +5,7 @@ pub struct MmioBus {
     pub rng: Option<VirtioRng>,
     pub vsock: Option<VirtioVsock>,
     pub fs_devs: Vec<VirtioFs>,
+    pub balloon: Option<VirtioBalloon>,
 }
 
 pub fn MmioBus.new() -> MmioBus {
@@ -13,6 +14,7 @@ pub fn MmioBus.new() -> MmioBus {
         rng: .None,
         vsock: .None,
         fs_devs: Vec.new(),
+        balloon: .None,
     }
 }
 
@@ -21,6 +23,7 @@ pub fn MmioBus.total_slots(bus: MmioBus) -> u64 {
         + (if bus.rng is .Some(_) { 1u64 } else { 0u64 })
         + (if bus.vsock is .Some(_) { 1u64 } else { 0u64 })
         + bus.fs_devs.len()
+        + (if bus.balloon is .Some(_) { 1u64 } else { 0u64 })
 }
 
 priv fn u64_to_hex(val: u64) -> str {
@@ -79,6 +82,10 @@ pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> need
     if slot >= cur && fs_idx < bus.fs_devs.len() {
         return .Some(bus.fs_devs[fs_idx].mmio_read(off, len))
     }
+    cur += bus.fs_devs.len()
+    if bus.balloon is .Some(b) {
+        if slot == cur { return .Some(b.mmio_read(off, len)) }
+    }
     .None
 }
 
@@ -120,6 +127,15 @@ pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u6
     if slot >= cur && fs_idx < bus.fs_devs.len() {
         bus.fs_devs[fs_idx].mmio_write(vm_fd, off, val)
         return true
+    }
+    cur += bus.fs_devs.len()
+    if bus.balloon is .Some(b) {
+        if slot == cur {
+            let bal = b
+            bal.mmio_write(vm_fd, mem, off, val)
+            bus.balloon = .Some(bal)
+            return true
+        }
     }
     false
 }

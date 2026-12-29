@@ -88,13 +88,19 @@ test "$g_h1" = "$host_h1" && echo "HOST_DISK_S1_SHA256=EXACT_MATCH"
 test "$g_hf" = "$host_hf" && echo "HOST_VFS_SHA256=EXACT_MATCH"
 
 echo "=== 2. 100x pause -> incremental snapshot -> resume soak + FD/RSS leak check + 25x CoW restore ==="
+mkdir -p "$WORK/idle_initrd/bin"
+cp /bin/busybox "$WORK/idle_initrd/bin/busybox"
+for cmd in sh sleep; do ln -sf busybox "$WORK/idle_initrd/bin/$cmd"; done
+printf '#!/bin/sh\nsleep 30\n' > "$WORK/idle_initrd/init"
+chmod +x "$WORK/idle_initrd/init"
+(cd "$WORK/idle_initrd" && find . | cpio -o -H newc --quiet | gzip -9 > "$WORK/idle_initrd.cpio.gz")
 python3 - << 'PY'
 import os, time, json, socket, subprocess
 
 WORK = "/tmp/bhv_soak"
 BHV = "/tmp/blood-hypervisor"
 KERNEL = "/workspace/blood-hypervisor/.test-artifacts/vmlinux-7.4"
-INITRD = "/tmp/bhv_dio/dio_initrd.cpio.gz"
+INITRD = f"{WORK}/idle_initrd.cpio.gz"
 sdir = f"{WORK}/snap"
 sock = f"{WORK}/soak.sock"
 

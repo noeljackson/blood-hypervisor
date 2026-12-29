@@ -89,3 +89,23 @@ test "gpa_to_off_checked rejects wraparound, PCI/MMIO hole, and cross-hole GPAs"
     }
 }
 
+test "VirtioBalloon inflate and free_page_reporting reclaim RAM via MADV_DONTNEED safely" {
+    provide { KvmShim } {
+        let .Some(ram) = KvmShim.mmap_anon(65536u64) else { assert false; return }
+        defer { let _ = KvmShim.munmap(ram, 65536u64) }
+        // Touch page at GPA 4096, then reclaim it via madvise_dontneed_guest -> must zero back to 0!
+        KvmShim.ptr_write_u32_le(ram, 4096u64, 0xdeadbeefu32)
+        assert KvmShim.ptr_read_u32_le(ram, 4096u64) == 0xdeadbeefu32
+        assert KvmShim.madvise_dontneed_guest(ram, 65536u64, 4096u64, 4096u64) == 0i32
+        assert KvmShim.ptr_read_u32_le(ram, 4096u64) == 0u32
+        // Reject unaligned, PCI-hole, and wraparound GPAs
+        assert KvmShim.madvise_dontneed_guest(ram, 65536u64, 4097u64, 4096u64) < 0i32
+        assert KvmShim.madvise_dontneed_guest(ram, 65536u64, 0xc0000000u64, 4096u64) < 0i32
+        assert KvmShim.madvise_dontneed_guest(ram, 65536u64, 0xfffffffffffff000u64, 8192u64) < 0i32
+        // Verify VirtioBalloon config space reflects num_pages
+        let bal = VirtioBalloon.new(9u32)
+        bal.num_pages = 256u32
+        assert bal.read_config(0u64, 4u64) == 256u64
+    }
+}
+
