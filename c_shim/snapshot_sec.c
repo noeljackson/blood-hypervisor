@@ -7,6 +7,8 @@
 #include <linux/kvm.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
+#include <linux/userfaultfd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -656,6 +658,107 @@ void *bhv_snapshot_mmap_memory_cow(const char *path, uint64_t ram_size) {
     madvise(p, (size_t)ram_size, MADV_DONTDUMP);
     bhv_prefault_hot_working_set((uint8_t *)p, ram_size);
     return p;
+}
+
+typedef struct {
+    int uffd;
+    int snap_fd;
+    uint8_t *ram;
+    uint64_t ram_size;
+} bhv_uffd_ctx_t;
+
+static void *bhv_uffd_handler_thread(void *arg) {
+    bhv_uffd_ctx_t *ctx = (bhv_uffd_ctx_t *)arg;
+    uint8_t page_buf[4096];
+    struct pollfd pfd = { .fd = ctx->uffd, .events = POLLIN, .revents = 0 };
+    for (;;) {
+        int pr = poll(&pfd, 1, 200);
+        if (pr <= 0) continue;
+        struct uffd_msg msg;
+        ssize_t n = read(ctx->uffd, &msg, sizeof(msg));
+        if (n <= 0) break;
+        if (msg.event != UFFD_EVENT_PAGEFAULT) continue;
+        uint64_t fault_addr = msg.arg.pagefault.address & ~4095ULL;
+        if (fault_addr < (uint64_t)(uintptr_t)ctx->ram) continue;
+        uint64_t off = fault_addr - (uint64_t)(uintptr_t)ctx->ram;
+        if (off >= ctx->ram_size) continue;
+        ssize_t got = pread(ctx->snap_fd, page_buf, 4096, (off_t)off);
+        if (got > 0) {
+            if (got < 4096) memset(page_buf + got, 0, (size_t)(4096 - got));
+            struct uffdio_copy cp;
+            memset(&cp, 0, sizeof(cp));
+            cp.dst = fault_addr;
+            cp.src = (uint64_t)(uintptr_t)page_buf;
+            cp.len = 4096;
+            (void)ioctl(ctx->uffd, UFFDIO_COPY, &cp);
+        } else {
+            struct uffdio_zeropage zp;
+            memset(&zp, 0, sizeof(zp));
+            zp.range.start = fault_addr;
+            zp.range.len = 4096;
+            (void)ioctl(ctx->uffd, UFFDIO_ZEROPAGE, &zp);
+        }
+    }
+    close(ctx->snap_fd);
+    close(ctx->uffd);
+    free(ctx);
+    return NULL;
+}
+
+// Lazy-fetch userfaultfd restore: maps anonymous RAM, registers UFFDIO_REGISTER_MODE_MISSING,
+// and serves 4 KiB pages on demand from snapshot backing store (falls back to CoW MAP_PRIVATE
+// if host kernel disallows unprivileged userfaultfd).
+void *bhv_snapshot_mmap_memory_uffd(const char *path, uint64_t ram_size) {
+    int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+    if (uffd < 0) {
+        return bhv_snapshot_mmap_memory_cow(path, ram_size);
+    }
+    struct uffdio_api api;
+    memset(&api, 0, sizeof(api));
+    api.api = UFFD_API;
+    if (ioctl(uffd, UFFDIO_API, &api) < 0) {
+        close(uffd);
+        return bhv_snapshot_mmap_memory_cow(path, ram_size);
+    }
+    int snap_fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (snap_fd < 0) {
+        close(uffd);
+        return NULL;
+    }
+    void *ram = mmap(NULL, (size_t)ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ram == MAP_FAILED) {
+        close(snap_fd);
+        close(uffd);
+        return NULL;
+    }
+    madvise(ram, (size_t)ram_size, MADV_DONTDUMP);
+    struct uffdio_register reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.range.start = (uint64_t)(uintptr_t)ram;
+    reg.range.len = ram_size;
+    reg.mode = UFFDIO_REGISTER_MODE_MISSING;
+    if (ioctl(uffd, UFFDIO_REGISTER, &reg) < 0) {
+        munmap(ram, (size_t)ram_size);
+        close(snap_fd);
+        close(uffd);
+        return bhv_snapshot_mmap_memory_cow(path, ram_size);
+    }
+    bhv_uffd_ctx_t *ctx = (bhv_uffd_ctx_t *)calloc(1, sizeof(bhv_uffd_ctx_t));
+    if (!ctx) {
+        munmap(ram, (size_t)ram_size);
+        close(snap_fd);
+        close(uffd);
+        return NULL;
+    }
+    ctx->uffd = uffd;
+    ctx->snap_fd = snap_fd;
+    ctx->ram = (uint8_t *)ram;
+    ctx->ram_size = ram_size;
+    pthread_t th;
+    if (pthread_create(&th, NULL, bhv_uffd_handler_thread, ctx) == 0) {
+        pthread_detach(th);
+    }
+    return ram;
 }
 
 int32_t bhv_snapshot_load_memory(const char *path, uint8_t *ram, uint64_t ram_size) {

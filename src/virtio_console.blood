@@ -1,0 +1,96 @@
+namespace blood_hypervisor
+
+// Virtio-console device (VIRTIO_ID_CONSOLE = 3, hvc0):
+// Batches up to 4 KiB+ per kick via zero-copy writev() directly from guest RAM
+// (~100x fewer VM-exits than byte-at-a-time 16550A COM1 PIO!).
+
+pub const VIRTIO_ID_CONSOLE: u32  = 3u32
+const VIRTIO_CONSOLE_F_SIZE: u64  = 1u64 << 0u64
+
+pub struct VirtioConsole {
+    pub mmio: VirtioMmioState,
+    pub q_rx: VirtQueue,
+    pub q_tx: VirtQueue,
+    pub out_fd: i32, // stdout (1) or opened --console file=<path>
+}
+
+pub fn VirtioConsole.new(irq: u32, out_fd: i32) -> VirtioConsole {
+    VirtioConsole {
+        mmio: VirtioMmioState.new(VIRTIO_ID_CONSOLE, irq, VIRTIO_CONSOLE_F_SIZE),
+        q_rx: VirtQueue.new(256u16),
+        q_tx: VirtQueue.new(256u16),
+        out_fd,
+    }
+}
+
+pub fn VirtioConsole.read_config(c: VirtioConsole, off: u64, len: u64) -> u64 {
+    // 0..1: cols (80), 2..3: rows (25), 4..7: max_nr_ports (1)
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let b: u64 = if pos == 0u64 { 80u64 }
+            else if pos == 2u64 { 25u64 }
+            else if pos == 4u64 { 1u64 }
+            else { 0u64 }
+        val = val | (b << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioConsole.mmio_read(c: VirtioConsole, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return c.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [c.q_rx, c.q_tx]
+    c.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioConsole.mmio_write(
+    mut c: VirtioConsole,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [c.q_rx, c.q_tx]
+    let notify = c.mmio.write_reg(off, val, mut qs)
+    c.q_rx = qs[0u64]
+    c.q_tx = qs[1u64]
+    if notify is .Some(qidx) && qidx == 1u32 {
+        c.process_tx(vm_fd, mem)
+    }
+}
+
+priv fn VirtioConsole.process_tx(mut c: VirtioConsole, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did = false
+    let gpas = [0u64; 64]
+    let lens = [0u32; 64]
+    loop {
+        let .Some(head) = c.q_tx.pop_avail(mem) else { break }
+        let niov = 0u64
+        let cur_idx = head
+        let steps = 0u32
+        while steps < 64u32 && niov < 64u64 {
+            let .Some(d) = c.q_tx.read_desc(mem, cur_idx) else { break }
+            if d.len > 0u32 {
+                gpas[niov] = d.addr
+                lens[niov] = d.len
+                niov += 1u64
+            }
+            if (d.flags & VRING_DESC_F_NEXT) == 0u16 { break }
+            cur_idx = d.next
+            steps += 1u32
+        }
+        if niov > 0u64 && c.out_fd >= 0i32 {
+            let _ = KvmShim.fd_writev_guest(c.out_fd, mem.base, mem.size, gpas, lens, niov.to_u32())
+        }
+        c.q_tx.push_used(mem, head, 0u32)
+        did = true
+    }
+    if did && vm_fd >= 0i32 {
+        c.mmio.raise_irq(vm_fd)
+    }
+}

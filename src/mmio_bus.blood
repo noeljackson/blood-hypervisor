@@ -6,6 +6,9 @@ pub struct MmioBus {
     pub vsock: Option<VirtioVsock>,
     pub fs_devs: Vec<VirtioFs>,
     pub balloon: Option<VirtioBalloon>,
+    pub console: Option<VirtioConsole>,
+    pub net: Option<VirtioNet>,
+    pub spare_disk_slots: u64,
 }
 
 pub fn MmioBus.new() -> MmioBus {
@@ -15,15 +18,21 @@ pub fn MmioBus.new() -> MmioBus {
         vsock: .None,
         fs_devs: Vec.new(),
         balloon: .None,
+        console: .None,
+        net: .None,
+        spare_disk_slots: 0u64,
     }
 }
 
 pub fn MmioBus.total_slots(bus: MmioBus) -> u64 {
     bus.disks.len()
+        + bus.spare_disk_slots
         + (if bus.rng is .Some(_) { 1u64 } else { 0u64 })
         + (if bus.vsock is .Some(_) { 1u64 } else { 0u64 })
         + bus.fs_devs.len()
         + (if bus.balloon is .Some(_) { 1u64 } else { 0u64 })
+        + (if bus.console is .Some(_) { 1u64 } else { 0u64 })
+        + (if bus.net is .Some(_) { 1u64 } else { 0u64 })
 }
 
 priv fn u64_to_hex(val: u64) -> str {
@@ -85,6 +94,14 @@ pub fn MmioBus.handle_read(bus: MmioBus, gpa: u64, len: u64) -> Option<u64> need
     cur += bus.fs_devs.len()
     if bus.balloon is .Some(b) {
         if slot == cur { return .Some(b.mmio_read(off, len)) }
+        cur += 1u64
+    }
+    if bus.console is .Some(c) {
+        if slot == cur { return .Some(c.mmio_read(off, len)) }
+        cur += 1u64
+    }
+    if bus.net is .Some(n) {
+        if slot == cur { return .Some(n.mmio_read(off, len)) }
     }
     .None
 }
@@ -134,6 +151,27 @@ pub fn MmioBus.handle_write(mut bus: MmioBus, vm_fd: i32, mem: GuestMem, gpa: u6
             let bal = b
             bal.mmio_write(vm_fd, mem, off, val)
             bus.balloon = .Some(bal)
+            return true
+        }
+        cur += 1u64
+    }
+    if bus.console is .Some(c) {
+        if slot == cur {
+            let con = c
+            con.mmio_write(vm_fd, mem, off, val)
+            bus.console = .Some(con)
+            return true
+        }
+        cur += 1u64
+    }
+    if bus.net is .Some(_) {
+        if slot == cur {
+            let opt_net = std.mem.take(mut bus.net)
+            if opt_net is .Some(n) {
+                let net = move n
+                net.mmio_write(vm_fd, mem, off, val)
+                bus.net = .Some(move net)
+            }
             return true
         }
     }

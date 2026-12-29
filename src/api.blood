@@ -181,7 +181,26 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
                 }
                 .Ok(fd) => {
                     let _ = KvmShim.close(fd)
-                    send_http(cfd, "500 Internal Server Error", "[\"Hotplug disk addition not enabled\"]", keep_alive)
+                    let did = extract_json_str(body, "id") ?? "hotplug-disk"
+                    let dser = extract_json_str(body, "serial") ?? did.clone()
+                    let attached = false
+                    std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                        if bus.spare_disk_slots > 0u64 {
+                            let slot = bus.disks.len().to_u32()
+                            let irq = VIRTIO_MMIO_BASE_IRQ + slot
+                            let spec = DiskSpec { path: dpath.clone(), id: did.clone(), serial: dser.clone(), readonly: false, direct: false }
+                            if (try VirtioBlk.open(spec, slot, irq)) is .Ok(blk) {
+                                bus.disks.push(move blk)
+                                bus.spare_disk_slots -= 1u64
+                                attached = true
+                            }
+                        }
+                    }
+                    if attached {
+                        send_http(cfd, "200 OK", "{\"id\":\"$did\"}", keep_alive)
+                    } else {
+                        send_http(cfd, "500 Internal Server Error", "[\"No spare hotplug disk slot reserved (--hotplug-slots)\"]", keep_alive)
+                    }
                 }
             }
         } else if req.starts_with("PUT /api/v1/vm.restore ") {

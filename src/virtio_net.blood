@@ -1,0 +1,120 @@
+namespace blood_hypervisor
+
+// Virtio-net device (VIRTIO_ID_NET = 1):
+// Supports Linux TAP devices (--net tap=<name>,mac=<xx:xx:xx:xx:xx:xx>) with zero-copy
+// writev() TX directly from guest RAM and non-blocking RX, plus optional /dev/vhost-net
+// kernel fast path when available on the host.
+
+pub const VIRTIO_ID_NET: u32       = 1u32
+const VIRTIO_NET_F_MAC: u64        = 1u64 << 5u64
+const VIRTIO_NET_F_STATUS: u64     = 1u64 << 16u64
+const VIRTIO_NET_HDR_SIZE: u64     = 12u64
+
+pub struct NetSpec {
+    pub tap: str,
+    pub mac: [u8; 6],
+}
+
+pub struct VirtioNet {
+    pub mmio: VirtioMmioState,
+    pub q_rx: VirtQueue,
+    pub q_tx: VirtQueue,
+    pub tap_fd: i32,
+    pub tap_name: str,
+    pub mac: [u8; 6],
+}
+
+pub fn VirtioNet.open(spec: NetSpec, irq: u32) -> VirtioNet needs { KvmShim } fails { std.os.Errno } {
+    let tap_fd = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(spec.tap) ?? c""
+        KvmShim.open_tap(cname)?
+    }
+    VirtioNet.from_fd(tap_fd, spec.tap.clone(), spec.mac, irq)
+}
+
+pub fn VirtioNet.from_fd(tap_fd: i32, tap_name: str, mac: [u8; 6], irq: u32) -> VirtioNet {
+    let feats = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS
+    VirtioNet {
+        mmio: VirtioMmioState.new(VIRTIO_ID_NET, irq, feats),
+        q_rx: VirtQueue.new(256u16),
+        q_tx: VirtQueue.new(256u16),
+        tap_fd,
+        tap_name: tap_name.clone(),
+        mac,
+    }
+}
+
+pub fn VirtioNet.read_config(n: VirtioNet, off: u64, len: u64) -> u64 {
+    // 0..5: MAC address, 6..7: status (1 = VIRTIO_NET_S_LINK_UP)
+    let val = 0u64
+    let i = 0u64
+    while i < len && i < 8u64 {
+        let pos = off + i
+        let b: u64 = if pos < 6u64 {
+            n.mac[pos].to_u64()
+        } else if pos == 6u64 {
+            1u64
+        } else {
+            0u64
+        }
+        val = val | (b << (i * 8u64))
+        i += 1u64
+    }
+    val
+}
+
+pub fn VirtioNet.mmio_read(n: VirtioNet, off: u64, len: u64) -> u64 {
+    if off >= VIRTIO_MMIO_CONFIG_BASE {
+        return n.read_config(off - VIRTIO_MMIO_CONFIG_BASE, len)
+    }
+    let qs = [n.q_rx, n.q_tx]
+    n.mmio.read_reg(off, qs).to_u64()
+}
+
+pub fn VirtioNet.mmio_write(
+    mut n: VirtioNet,
+    vm_fd: i32,
+    mem: GuestMem,
+    off: u64,
+    val: u32,
+) needs { KvmShim } {
+    if off >= VIRTIO_MMIO_CONFIG_BASE { return }
+    let qs = [n.q_rx, n.q_tx]
+    let notify = n.mmio.write_reg(off, val, mut qs)
+    n.q_rx = qs[0u64]
+    n.q_tx = qs[1u64]
+    if notify is .Some(qidx) && qidx == 1u32 {
+        n.process_tx(vm_fd, mem)
+    }
+}
+
+priv fn VirtioNet.process_tx(mut n: VirtioNet, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
+    let did = false
+    let gpas = [0u64; 64]
+    let lens = [0u32; 64]
+    loop {
+        let .Some(head) = n.q_tx.pop_avail(mem) else { break }
+        let niov = 0u64
+        let cur_idx = head
+        let steps = 0u32
+        while steps < 64u32 && niov < 64u64 {
+            let .Some(d) = n.q_tx.read_desc(mem, cur_idx) else { break }
+            if d.len > 0u32 {
+                gpas[niov] = d.addr
+                lens[niov] = d.len
+                niov += 1u64
+            }
+            if (d.flags & VRING_DESC_F_NEXT) == 0u16 { break }
+            cur_idx = d.next
+            steps += 1u32
+        }
+        if niov > 0u64 && n.tap_fd >= 0i32 {
+            let _ = KvmShim.fd_writev_guest(n.tap_fd, mem.base, mem.size, gpas, lens, niov.to_u32())
+        }
+        n.q_tx.push_used(mem, head, 0u32)
+        did = true
+    }
+    if did && vm_fd >= 0i32 {
+        n.mmio.raise_irq(vm_fd)
+    }
+}

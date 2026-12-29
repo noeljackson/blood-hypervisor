@@ -109,3 +109,16 @@ test "VirtioBalloon inflate and free_page_reporting reclaim RAM via MADV_DONTNEE
     }
 }
 
+test "VirtioConsole (hvc0) and VirtioNet (TAP) expose valid Virtio-MMIO v2 IDs and config" {
+    let con = VirtioConsole.new(10u32, -1i32)
+    assert con.mmio_read(VIRTIO_MMIO_DEVICE_ID, 4u64) == VIRTIO_ID_CONSOLE.to_u64()
+    assert con.mmio_read(VIRTIO_MMIO_CONFIG_BASE + 0u64, 2u64) == 80u64 // cols
+    assert con.mmio_read(VIRTIO_MMIO_CONFIG_BASE + 2u64, 2u64) == 25u64 // rows
+
+    let mac = [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+    let net = VirtioNet.from_fd(-1i32, "tap0", mac, 11u32)
+    assert net.mmio_read(VIRTIO_MMIO_DEVICE_ID, 4u64) == VIRTIO_ID_NET.to_u64()
+    assert net.mmio_read(VIRTIO_MMIO_CONFIG_BASE + 0u64, 1u64) == 0x52u64
+    assert net.mmio_read(VIRTIO_MMIO_CONFIG_BASE + 6u64, 2u64) == 1u64 // LINK_UP
+}
+

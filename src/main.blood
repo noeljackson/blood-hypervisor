@@ -22,6 +22,11 @@ struct CliConfig {
     vsock: Option<VsockSpec>,
     fs_devs: Vec<FsSpec>,
     balloon_enable: bool,
+    console_file: Option<str>,
+    console_tty: bool,
+    net_spec: Option<NetSpec>,
+    hotplug_slots: u64,
+    restore_uffd: bool,
     api_socket: Option<str>,
     restore_dir: Option<str>,
     seccomp_enable: bool,
@@ -97,6 +102,11 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let vsock: Option<VsockSpec> = .None
     let fs_devs: Vec<FsSpec> = Vec.new()
     let balloon_enable = false
+    let console_file: Option<str> = .None
+    let console_tty = false
+    let net_spec: Option<NetSpec> = .None
+    let hotplug_slots = 0u64
+    let restore_uffd = false
     let api_socket: Option<str> = .None
     let restore_dir: Option<str> = .None
     let seccomp_enable = false
@@ -191,6 +201,30 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
         } else if args[i] == "--balloon" {
             balloon_enable = true
             i += 1u64
+        } else if args[i] == "--console" && i + 1u64 < args.len() {
+            let cv = args[i + 1u64]
+            if cv == "tty" {
+                console_tty = true
+            } else if cv.starts_with("file=") {
+                console_file = .Some(cv[5u64 .. cv.len()].clone())
+            }
+            i += 2u64
+        } else if args[i] == "--net" && i + 1u64 < args.len() {
+            let nv = args[i + 1u64]
+            if parse_kv_str(nv, "tap") is .Some(t) {
+                net_spec = .Some(NetSpec { tap: t, mac: [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8] })
+            }
+            i += 2u64
+        } else if args[i] == "--hotplug-slots" && i + 1u64 < args.len() {
+            hotplug_slots = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else if args[i] == "--restore-uffd" && i + 1u64 < args.len() {
+            let spec = args[i + 1u64]
+            let url = parse_kv_str(spec, "source_url") ?? spec.clone()
+            let dir = if url.starts_with("file://") { url[7u64 .. url.len()].clone() } else { url }
+            restore_dir = .Some(dir)
+            restore_uffd = true
+            i += 2u64
         } else if args[i] == "--zygote" && i + 1u64 < args.len() {
             zygote_socket = .Some(args[i + 1u64].clone())
             i += 2u64
@@ -205,7 +239,8 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     .Some(CliConfig {
         kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
         memory_file, prewarm_restore, zygote_socket,
-        serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, balloon_enable, api_socket,
+        serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, balloon_enable,
+        console_file, console_tty, net_spec, hotplug_slots, restore_uffd, api_socket,
         restore_dir, seccomp_enable, landlock_enable, landlock_rules,
     })
 }
@@ -571,7 +606,11 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
         let mem_path = "$rdir/memory-ranges"
         provide { std.mem.Arena } {
             let cm = std.ffi.CStr.from_str(mem_path) ?? c""
-            KvmShim.snapshot_mmap_memory_cow(cm, mem_size)
+            if cfg.restore_uffd {
+                KvmShim.snapshot_mmap_memory_uffd(cm, mem_size)
+            } else {
+                KvmShim.snapshot_mmap_memory_cow(cm, mem_size)
+            }
         }
     } else if cfg.memory_file is .Some(mf) {
         memfd = provide { std.mem.Arena } {
@@ -659,6 +698,23 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
         let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
         mmio_bus.balloon = .Some(VirtioBalloon.new(irq))
     }
+    if cfg.console_tty {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        mmio_bus.console = .Some(VirtioConsole.new(irq, 1i32))
+    } else if cfg.console_file is .Some(cf) {
+        let cfd = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(cf) ?? c""
+            KvmShim.open_console_file(cp)?
+        }
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        mmio_bus.console = .Some(VirtioConsole.new(irq, cfd))
+    }
+    if cfg.net_spec is .Some(ns) {
+        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
+        let net = VirtioNet.open(ns, irq)?
+        mmio_bus.net = .Some(move net)
+    }
+    mmio_bus.spare_disk_slots = cfg.hotplug_slots
 
     // Bind optional API socket BEFORE Landlock/seccomp confinement
     let api_listen_fd = -1i32

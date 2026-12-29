@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/if.h>
+#include <linux/if_tun.h>
 #include <linux/kvm.h>
 #include <poll.h>
 #include <signal.h>
@@ -314,4 +316,29 @@ int32_t bhv_zygote_wait_and_fork(const char *zygote_sock, uint8_t *out_buf, uint
         (void)w;
         close(cfd);
     }
+}
+
+// Open a Linux TAP device with IFF_TAP | IFF_NO_PI | IFF_VNET_HDR (12-byte virtio_net_hdr_v1)
+int32_t bhv_open_tap(const char *ifname) {
+    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    ifr.ifr_flags = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR;
+    if (ifname && ifname[0] != '\0') {
+        strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+    }
+    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    int hdr_sz = 12;
+    (void)ioctl(fd, TUNSETVNETHDRSZ, &hdr_sz);
+    return (int32_t)fd;
+}
+
+int32_t bhv_open_console_file(const char *path) {
+    return (int32_t)open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 }
