@@ -113,7 +113,10 @@ kill "$bhvpid" "$vfspid" 2>/dev/null || true
 wait "$bhvpid" 2>/dev/null || true
 
 grep -E "^(CHAOS_|PAT_H=)" "$WORK/serial.log"
-grep -q "CHAOS_R0=OK" "$WORK/serial.log" && grep -q "CHAOS_R1=OK" "$WORK/serial.log" && echo "MID_IO_INTEGRITY=100PCT_EXACT"
+grep -q "CHAOS_R0=OK" "$WORK/serial.log"
+grep -q "CHAOS_R1=OK" "$WORK/serial.log"
+grep -q "CHAOS_IO_DONE" "$WORK/serial.log"
+echo "MID_IO_INTEGRITY=100PCT_EXACT"
 
 # Verify CoW restoring the mid-I/O snapshot!
 rsock="$WORK/restore.sock"

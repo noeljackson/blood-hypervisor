@@ -772,6 +772,7 @@ int32_t bhv_seccomp_install_blk_thread(void) {
         ALLOW_SYSCALL(SYS_sigaltstack),
         ALLOW_SYSCALL(SYS_rt_sigprocmask),
         ALLOW_SYSCALL(SYS_rt_sigreturn),
+        ALLOW_SYSCALL(SYS_restart_syscall),
         ALLOW_SYSCALL(SYS_exit),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     };
@@ -901,6 +902,7 @@ int32_t bhv_seccomp_install(void) {
         ALLOW_SYSCALL(SYS_rt_sigaction),
         ALLOW_SYSCALL(SYS_rt_sigprocmask),
         ALLOW_SYSCALL(SYS_rt_sigreturn),
+        ALLOW_SYSCALL(SYS_restart_syscall),
         ALLOW_SYSCALL(SYS_sigaltstack),
         ALLOW_SYSCALL(SYS_tgkill),
         ALLOW_SYSCALL(SYS_getpid),
