@@ -196,3 +196,8 @@ void bhv_memset_guest(uint8_t *dst, uint8_t val, uint64_t len) {
         memset(dst, (int)val, (size_t)len);
     }
 }
+
+int64_t bhv_pwrite_buf(int32_t fd, const uint8_t *src, uint64_t len, uint64_t file_off) {
+    ssize_t n = pwrite(fd, src, (size_t)len, (off_t)file_off);
+    return (n < 0) ? -1 : (int64_t)n;
+}

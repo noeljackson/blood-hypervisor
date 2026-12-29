@@ -5,6 +5,7 @@ pub struct ApiThreadArg {
     pub vm_fd: i32,
     pub memfd: i32,
     pub vcpus: u32,
+    pub max_vcpus: u32,
     pub guest_mem: GuestMem,
     pub config_json: str,
     pub mmio: std.sync.Shared<std.sync.Mutex<MmioBus>>,
@@ -53,6 +54,41 @@ priv fn extract_json_str(body: str, key: str) -> Option<str> {
     .None
 }
 
+priv fn extract_json_u64(body: str, key: str) -> Option<u64> {
+    if extract_json_str(body, key) is .Some(s) {
+        return (try std.num.parse_u64(s)).ok()
+    }
+    let needle = "\"$key\""
+    let b = std.bytes.of_str(body)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0u64 || b.len() < n.len() { return .None }
+    let i = 0u64
+    while i + n.len() <= b.len() {
+        let matched = true
+        let j = 0u64
+        while j < n.len() {
+            if b[i + j] != n[j] { matched = false; break }
+            j += 1u64
+        }
+        if matched {
+            let p = i + n.len()
+            while p < b.len() && b[p] != 0x3au8 { p += 1u64 }
+            if p >= b.len() { return .None }
+            p += 1u64
+            while p < b.len() && (b[p] == 0x20u8 || b[p] == 0x09u8) { p += 1u64 }
+            let start = p
+            while p < b.len() && b[p] >= 0x30u8 && b[p] <= 0x39u8 { p += 1u64 }
+            if p > start {
+                let s = std.text.from_utf8_lossy(b.view_of()[start .. p])
+                return (try std.num.parse_u64(s)).ok()
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim } {
     defer KvmShim.close(cfd)
     let buf = [0u8; 4096]
@@ -76,6 +112,33 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
             }
         }
         if got == 0u64 { return }
+        // Fast binary prewarm restore frame: [0x01][len_u16_le][snap_dir_bytes] -> replies [0x00] (OK) or [0x01] (ERR)
+        if buf[0u64] == 1u8 && got >= 3u64 {
+            let dlen = (buf[1u64].to_u64() | (buf[2u64].to_u64() << 8u64))
+            if 3u64 + dlen <= got {
+                if KvmShim.is_paused() == 0u32 {
+                    KvmShim.set_paused(1u32)
+                    let _ = KvmShim.wait_all_vcpus_paused(1000u32)
+                }
+                let dir = std.text.from_utf8_lossy(buf[3u64 .. 3u64 + dlen])
+                let state_path = "$dir/state.bin"
+                let mem_path = "$dir/memory-ranges"
+                let ok = provide { std.mem.Arena } {
+                    let cs = std.ffi.CStr.from_str(state_path) ?? c""
+                    let cm = std.ffi.CStr.from_str(mem_path) ?? c""
+                    KvmShim.prewarm_restore_now(arg.vm_fd, arg.vcpus, arg.guest_mem.base, arg.guest_mem.size, cs, cm)
+                }
+                let reply = [if ok == 0i32 { 0u8 } else { 1u8 }]
+                if ok == 0i32 {
+                    std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                        bus.restore_from_snapshot()
+                    }
+                    KvmShim.set_paused(0u32)
+                }
+                let _ = KvmShim.fd_write_all(cfd, reply, 1u64)
+                continue
+            }
+        }
         let req = std.text.from_utf8_lossy(buf[0u64 .. got])
         let keep_alive = req.contains("Connection: keep-alive") || req.contains("connection: keep-alive")
 
@@ -97,7 +160,8 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
             send_http(cfd, "200 OK", "{\"version\":\"blood-hypervisor 0.1.0\",\"pid\":$pid}", keep_alive)
         } else if req.starts_with("GET /api/v1/vm.info ") {
             let state = if KvmShim.is_paused() != 0u32 { "Paused" } else { "Running" }
-            send_http(cfd, "200 OK", "{\"state\":\"$state\",\"memory_actual_size\":${arg.guest_mem.size}}", keep_alive)
+            let cur_vcpus = KvmShim.vcpu_get_desired()
+            send_http(cfd, "200 OK", "{\"state\":\"$state\",\"vcpus\":$cur_vcpus,\"max_vcpus\":${arg.max_vcpus},\"memory_actual_size\":${arg.guest_mem.size}}", keep_alive)
         } else if req.starts_with("PUT /api/v1/vm.pause ") {
             KvmShim.set_paused(1u32)
             let ok = KvmShim.wait_all_vcpus_paused(5000u32)
@@ -231,24 +295,38 @@ priv fn handle_api_conn(cfd: i32, arg: ApiThreadArg) needs { std.sys.Fs, KvmShim
                 send_http(cfd, "500 Internal Server Error", "[\"Prewarmed restore failed\"]", keep_alive)
             }
         } else if req.starts_with("PUT /api/v1/vm.resize ") {
-            // Dynamically inflate/deflate virtio-balloon via {"balloon_mib": "<N>"}
-            let target_mib = match extract_json_str(body, "balloon_mib") {
-                .Some(s) => (try std.num.parse_u64(s)).ok() ?? 0u64,
-                .None => 0u64,
-            }
-            let resized = false
-            std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
-                if bus.balloon is .Some(b) {
-                    let bal = b
-                    bal.set_target_mib(arg.vm_fd, target_mib)
-                    bus.balloon = .Some(bal)
-                    resized = true
+            // Supports live vCPU hotplug (desired_vcpus) and dynamic virtio-balloon RAM resize (balloon_mib)
+            let handled_any = false
+            if extract_json_u64(body, "desired_vcpus") is .Some(dv) {
+                if dv < 1u64 || dv > arg.max_vcpus.to_u64() {
+                    send_http(cfd, "400 Bad Request", "[\"desired_vcpus out of range (1..=${arg.max_vcpus})\"]", keep_alive)
+                    if !keep_alive { return }
+                    continue
                 }
+                KvmShim.vcpu_set_desired(dv.to_u32(), arg.max_vcpus)
+                handled_any = true
             }
-            if resized {
+            if extract_json_u64(body, "balloon_mib") is .Some(target_mib) {
+                let resized = false
+                std.sync.Shared.with_mutex(arg.mmio) { mut bus =>
+                    if bus.balloon is .Some(b) {
+                        let bal = b
+                        bal.set_target_mib(arg.vm_fd, target_mib)
+                        bus.balloon = .Some(bal)
+                        resized = true
+                    }
+                }
+                if !resized {
+                    send_http(cfd, "500 Internal Server Error", "[\"Balloon device not enabled\"]", keep_alive)
+                    if !keep_alive { return }
+                    continue
+                }
+                handled_any = true
+            }
+            if handled_any {
                 send_http(cfd, "204 No Content", "", keep_alive)
             } else {
-                send_http(cfd, "500 Internal Server Error", "[\"Balloon device not enabled\"]", keep_alive)
+                send_http(cfd, "400 Bad Request", "[\"Specify desired_vcpus and/or balloon_mib\"]", keep_alive)
             }
         } else if req.starts_with("PUT /api/v1/vm.shutdown ") || req.starts_with("PUT /api/v1/vmm.shutdown ") {
             send_http(cfd, "204 No Content", "", false)

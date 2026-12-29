@@ -10,6 +10,7 @@ struct CliConfig {
     initramfs: Option<str>,
     cmdline: str,
     vcpus: u32,
+    max_vcpus: u32,
     memory_mib: u64,
     shared_memory: bool,
     memory_file: Option<str>,
@@ -90,6 +91,7 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     let initramfs: Option<str> = .None
     let cmdline = "console=ttyS0 rdinit=/init reboot=k panic=-1"
     let vcpus = 1u32
+    let max_vcpus = 1u32
     let memory_mib = 256u64
     let shared_memory = false
     let memory_file: Option<str> = .None
@@ -129,6 +131,8 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
             let spec = args[i + 1u64]
             let n = parse_kv_u64(spec, "boot") ?? (std.num.parse_u64(spec) ?? 1u64)
             if n >= 1u64 && n <= 32u64 { vcpus = n.to_u32() }
+            let m = parse_kv_u64(spec, "max") ?? vcpus.to_u64()
+            if m >= vcpus.to_u64() && m <= 32u64 { max_vcpus = m.to_u32() } else { max_vcpus = vcpus }
             i += 2u64
         } else if flag == "--memory" && i + 1u64 < args.len() {
             let spec = args[i + 1u64]
@@ -236,8 +240,9 @@ priv fn parse_args(args: [str]) -> Option<CliConfig> {
     if kernel is .None && restore_dir is .None && !prewarm_restore && zygote_socket is .None {
         return .None
     }
+    if max_vcpus < vcpus { max_vcpus = vcpus }
     .Some(CliConfig {
-        kernel, initramfs, cmdline, vcpus, memory_mib, shared_memory,
+        kernel, initramfs, cmdline, vcpus, max_vcpus, memory_mib, shared_memory,
         memory_file, prewarm_restore, zygote_socket,
         serial_enabled, serial_file, disks, rng_src, vsock, fs_devs, balloon_enable,
         console_file, console_tty, net_spec, hotplug_slots, restore_uffd, api_socket,
@@ -294,7 +299,7 @@ priv fn build_config_json(cfg: CliConfig) -> str {
     }
     ll_rules_json = "$ll_rules_json]"
 
-    "{\"cpus\":{\"boot_vcpus\":${cfg.vcpus},\"max_vcpus\":${cfg.vcpus}},\"memory\":{\"size\":$mem_bytes,\"shared\":$shared_str,\"mergeable\":false,\"hugepages\":false},\"disks\":$disks_json,\"vsock\":$vsock_json,\"fs\":$fs_json,\"rng\":$rng_json,\"serial\":{\"mode\":\"$ser_mode\"},\"console\":{\"mode\":\"Off\"},\"landlock_enable\":$ll_str,\"landlock_rules\":$ll_rules_json}"
+    "{\"cpus\":{\"boot_vcpus\":${cfg.vcpus},\"max_vcpus\":${cfg.max_vcpus}},\"memory\":{\"size\":$mem_bytes,\"shared\":$shared_str,\"mergeable\":false,\"hugepages\":false},\"disks\":$disks_json,\"vsock\":$vsock_json,\"fs\":$fs_json,\"rng\":$rng_json,\"serial\":{\"mode\":\"$ser_mode\"},\"console\":{\"mode\":\"Off\"},\"landlock_enable\":$ll_str,\"landlock_rules\":$ll_rules_json}"
 }
 
 struct VcpuThreadArg {
@@ -385,6 +390,9 @@ priv fn vcpu_loop(move arg: VcpuThreadArg) -> u64 needs { std.sys.Stdio, KvmShim
     let _ = KvmShim.seccomp_install_vcpu_thread()
 
     let exits = 0u64
+    if KvmShim.vcpu_wait_online(arg.vcpu_id) == 0u32 {
+        return 0u64
+    }
     loop {
         if KvmShim.is_shutdown() != 0u32 { break }
         if KvmShim.is_paused() != 0u32 {
@@ -729,6 +737,7 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
     let entry_gpa = 0u64
     let is_restore = false
     let num_vcpus = cfg.vcpus
+    let max_vcpus = if cfg.max_vcpus > cfg.vcpus { cfg.max_vcpus } else { cfg.vcpus }
 
     if cfg.prewarm_restore {
         is_restore = true
@@ -761,7 +770,7 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
         std.sys.Stdio.eprintln("[blood-hypervisor] Restoring snapshot from $rdir (cow=$used_cow_restore vcpus=$num_vcpus ram=${cfg.memory_mib}MiB)")
     } else {
         let .Some(kpath) = cfg.kernel else { fail BootError.InvalidElf }
-        write_acpi_tables(guest_mem, num_vcpus, mmio_bus.total_slots().to_u32())?
+        write_acpi_tables(guest_mem, num_vcpus, max_vcpus, mmio_bus.total_slots().to_u32())?
         let loaded = load_pvh_kernel_fd(guest_mem, kpath, cfg.initramfs, cfg.cmdline)?
         entry_gpa = loaded.entry_gpa
         std.sys.Stdio.eprintln(
@@ -774,6 +783,7 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
 
     let mmap_size = KvmShim.ioctl_val(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0u64)?.to_u64()
     KvmShim.vcpu_signals_init(num_vcpus)
+    KvmShim.vcpu_set_desired(num_vcpus, max_vcpus)
     KvmShim.vcpu_fd_clear_all()
     if cfg.prewarm_restore {
         KvmShim.set_paused(1u32)
@@ -816,6 +826,7 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
             vm_fd,
             memfd,
             vcpus: num_vcpus,
+            max_vcpus,
             guest_mem,
             config_json: build_config_json(cfg),
             mmio: mmio_shared.share(),
@@ -828,8 +839,9 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
         }
     }
 
-    // Optional hybrid vsock poller thread
-    if has_vsock {
+    // Optional hybrid vsock / virtio-net RX poller thread
+    let has_net = cfg.net_spec is .Some(_)
+    if has_vsock || has_net {
         let varg = VsockPollArg {
             vm_fd,
             guest_mem,
@@ -852,14 +864,14 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
         }
     }
 
-    // Spawn AP vCPU threads (1..num_vcpus-1) and run vCPU 0 directly on the main thread
+    // Spawn AP vCPU threads (1..max_vcpus-1; APs >= num_vcpus park until vm.resize onlines them)
     let id = 1u32
-    while id < num_vcpus {
+    while id < max_vcpus {
         let targ = VcpuThreadArg {
             kvm_fd,
             vm_fd,
             vcpu_id: id,
-            num_vcpus,
+            num_vcpus: max_vcpus,
             entry_gpa,
             is_restore,
             prewarm_restore: cfg.prewarm_restore,

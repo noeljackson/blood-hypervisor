@@ -189,6 +189,11 @@ pub fn MmioBus.vsock_poll_fds(bus: MmioBus) -> Vec<i32> {
             i += 1u64
         }
     }
+    if bus.net is .Some(n) {
+        if n.vhost_fd < 0i32 && n.tap_fd >= 0i32 {
+            fds.push(n.tap_fd)
+        }
+    }
     fds
 }
 
@@ -198,6 +203,12 @@ pub fn MmioBus.poll_vsock(mut bus: MmioBus, vm_fd: i32, mem: GuestMem) needs { K
         let v = move vs
         v.poll_host(vm_fd, mem)
         bus.vsock = .Some(move v)
+    }
+    let opt_net = std.mem.take(mut bus.net)
+    if opt_net is .Some(n) {
+        let net = move n
+        let _ = net.poll_rx(vm_fd, mem)
+        bus.net = .Some(move net)
     }
 }
 

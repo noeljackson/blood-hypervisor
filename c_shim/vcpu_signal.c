@@ -17,6 +17,8 @@ static _Atomic uint32_t g_shutdown = 0;
 static _Atomic uint32_t g_paused = 0;
 static _Atomic uint32_t g_paused_count = 0;
 static _Atomic uint32_t g_num_vcpus = 0;
+static _Atomic uint32_t g_desired_vcpus = 0;
+static _Atomic uint32_t g_max_vcpus = 0;
 
 static void futex_wait_timeout(_Atomic uint32_t *addr, uint32_t expected, long nsec) {
     struct timespec ts = { .tv_sec = 0, .tv_nsec = nsec };
@@ -71,7 +73,37 @@ void bhv_request_shutdown(void) {
     atomic_store_explicit(&g_shutdown, 1, memory_order_release);
     futex_wake_all(&g_paused);
     futex_wake_all(&g_paused_count);
+    futex_wake_all(&g_desired_vcpus);
     bhv_vcpu_kick_all();
+}
+
+void bhv_vcpu_set_desired(uint32_t desired, uint32_t max_vcpus) {
+    if (max_vcpus > BHV_MAX_VCPUS) max_vcpus = BHV_MAX_VCPUS;
+    if (desired < 1) desired = 1;
+    if (desired > max_vcpus) desired = max_vcpus;
+    atomic_store_explicit(&g_max_vcpus, max_vcpus, memory_order_release);
+    atomic_store_explicit(&g_desired_vcpus, desired, memory_order_release);
+    atomic_store_explicit(&g_num_vcpus, desired, memory_order_release);
+    futex_wake_all(&g_desired_vcpus);
+}
+
+uint32_t bhv_vcpu_get_desired(void) {
+    return atomic_load_explicit(&g_desired_vcpus, memory_order_acquire);
+}
+
+uint32_t bhv_vcpu_get_max(void) {
+    return atomic_load_explicit(&g_max_vcpus, memory_order_acquire);
+}
+
+// Park hotplug AP vCPU until desired_vcpus > vcpu_id or shutdown.
+// Returns 1 if onlined, 0 if VM is shutting down.
+uint32_t bhv_vcpu_wait_online(uint32_t vcpu_id) {
+    for (;;) {
+        if (atomic_load_explicit(&g_shutdown, memory_order_acquire)) return 0;
+        uint32_t cur = atomic_load_explicit(&g_desired_vcpus, memory_order_acquire);
+        if (vcpu_id < cur) return 1;
+        futex_wait(&g_desired_vcpus, cur);
+    }
 }
 
 uint32_t bhv_is_shutdown(void) {

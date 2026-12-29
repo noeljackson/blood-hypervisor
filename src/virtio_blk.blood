@@ -33,6 +33,7 @@ pub struct VirtioBlk {
     pub q0: VirtQueue,
     pub q1: VirtQueue,
     pub fd: i32,
+    pub qcow2: Option<Qcow2Image>,
     pub num_sectors: u64,
     pub readonly: bool,
     pub id: str,
@@ -47,8 +48,12 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
         let cpath = std.ffi.CStr.from_str(spec.path) ?? c""
         KvmShim.open_disk(cpath, ro_flag, dir_flag)?
     }
+    let qcow2 = Qcow2Image.probe(fd)
     let fsize = KvmShim.file_size(fd)
-    let sectors = if fsize > 0i64 { fsize.to_u64() / 512u64 } else { 0u64 }
+    let sectors = match qcow2 {
+        .Some(q) => q.size / 512u64,
+        .None => if fsize > 0i64 { fsize.to_u64() / 512u64 } else { 0u64 },
+    }
     let feats = VIRTIO_BLK_F_SIZE_MAX
         | VIRTIO_BLK_F_SEG_MAX
         | VIRTIO_BLK_F_FLUSH
@@ -64,6 +69,7 @@ pub fn VirtioBlk.open(spec: DiskSpec, slot: u32, irq: u32) -> VirtioBlk needs { 
         q0: VirtQueue.new(512u16),
         q1: VirtQueue.new(512u16),
         fd,
+        qcow2,
         num_sectors: sectors,
         readonly: spec.readonly,
         id: spec.id.clone(),
@@ -135,7 +141,7 @@ pub fn VirtioBlk.mmio_write(
     let notify = blk.mmio.write_reg(off, val, mut qs)
     blk.q0 = qs[0u64]
     blk.q1 = qs[1u64]
-    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 {
+    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 && blk.qcow2 is .None {
         let qidx = blk.mmio.queue_sel
         let mmio_gpa = VIRTIO_MMIO_BASE_GPA + blk.slot.to_u64() * VIRTIO_MMIO_STRIDE
         let ro = if blk.readonly { 1u32 } else { 0u32 }
@@ -223,15 +229,52 @@ priv fn VirtioBlk.handle_request(blk: VirtioBlk, mem: GuestMem, head: u16) -> u3
                 i += 1u64
             }
             let is_w = if req_type == VIRTIO_BLK_T_OUT { 1u32 } else { 0u32 }
-            let n = KvmShim.blk_rw_iov(
-                blk.fd, mem.base, mem.size,
-                gpas.view_of(), lens.view_of(), data_count.to_u32(),
-                file_off, is_w
-            )
-            if n < 0i64 {
-                status = VIRTIO_BLK_S_IOERR
-            } else if req_type == VIRTIO_BLK_T_IN {
-                bytes_written += total_len
+            if blk.qcow2 is .Some(qimg) {
+                let cur_off = file_off
+                let ok_all = true
+                let k = 0u64
+                let tmp = [0u8; 4096]
+                while k < data_count {
+                    let d = descs[k]
+                    let dlen = d.len.to_u64()
+                    if KvmShim.test_gpa_checked(d.addr, dlen, mem.size) != 0i32 {
+                        ok_all = false
+                        break
+                    }
+                    let goff = if d.addr >= 0x100000000u64 { d.addr - 0x40000000u64 } else { d.addr }
+                    let done = 0u64
+                    while done < dlen {
+                        let rem = dlen - done
+                        let chunk = if rem < 4096u64 { rem } else { 4096u64 }
+                        if is_w != 0u32 {
+                            KvmShim.memcpy_from_guest_at(mut tmp, mem.base, goff + done, chunk)
+                            if !qimg.write_at(cur_off + done, tmp, chunk) { ok_all = false; break }
+                        } else {
+                            if !qimg.read_at(cur_off + done, mut tmp, chunk) { ok_all = false; break }
+                            KvmShim.memcpy_to_guest_at(mem.base, goff + done, tmp, chunk)
+                        }
+                        done += chunk
+                    }
+                    if !ok_all { break }
+                    cur_off += dlen
+                    k += 1u64
+                }
+                if !ok_all {
+                    status = VIRTIO_BLK_S_IOERR
+                } else if req_type == VIRTIO_BLK_T_IN {
+                    bytes_written += total_len
+                }
+            } else {
+                let n = KvmShim.blk_rw_iov(
+                    blk.fd, mem.base, mem.size,
+                    gpas.view_of(), lens.view_of(), data_count.to_u32(),
+                    file_off, is_w
+                )
+                if n < 0i64 {
+                    status = VIRTIO_BLK_S_IOERR
+                } else if req_type == VIRTIO_BLK_T_IN {
+                    bytes_written += total_len
+                }
             }
         }
     } else if req_type == VIRTIO_BLK_T_FLUSH {

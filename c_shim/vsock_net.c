@@ -4,6 +4,7 @@
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <linux/kvm.h>
+#include <linux/vhost.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -341,4 +342,95 @@ int32_t bhv_open_tap(const char *ifname) {
 
 int32_t bhv_open_console_file(const char *path) {
     return (int32_t)open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+}
+
+int32_t bhv_socketpair_nb(int32_t *out_fds) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) < 0) return -1;
+    out_fds[0] = (int32_t)sv[0];
+    out_fds[1] = (int32_t)sv[1];
+    return 0;
+}
+
+static uint64_t gpa_to_hva(uint8_t *ram, uint64_t mem_size, uint64_t gpa) {
+    if (gpa >= 0xc0000000ULL && gpa < 0x100000000ULL) return 0;
+    uint64_t off = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+    if (off >= mem_size) return 0;
+    return (uint64_t)(uintptr_t)(ram + off);
+}
+
+// Kernel /dev/vhost-net handoff for zero-copy packet fast path (RX vq 0 + TX vq 1).
+// Returns vhost_fd >= 0 on success, or -1 to gracefully fall back to Blood userspace TAP.
+int32_t bhv_vhost_net_attach(
+    int32_t vm_fd, int32_t tap_fd, uint8_t *ram, uint64_t mem_size,
+    uint64_t mmio_gpa, uint32_t irq,
+    uint64_t rx_desc, uint64_t rx_avail, uint64_t rx_used, uint16_t rx_size,
+    uint64_t tx_desc, uint64_t tx_avail, uint64_t tx_used, uint16_t tx_size
+) {
+    if (vm_fd < 0 || tap_fd < 0 || !ram || mem_size == 0) return -1;
+    int vfd = open("/dev/vhost-net", O_RDWR | O_CLOEXEC);
+    if (vfd < 0) return -1;
+    if (ioctl(vfd, VHOST_SET_OWNER, NULL) < 0) { close(vfd); return -1; }
+    uint64_t features = 0;
+    (void)ioctl(vfd, VHOST_SET_FEATURES, &features);
+
+    struct {
+        struct vhost_memory hdr;
+        struct vhost_memory_region regs[2];
+    } mem;
+    memset(&mem, 0, sizeof(mem));
+    if (mem_size <= 0xc0000000ULL) {
+        mem.hdr.nregions = 1;
+        mem.regs[0].guest_phys_addr = 0;
+        mem.regs[0].memory_size = mem_size;
+        mem.regs[0].userspace_addr = (uint64_t)(uintptr_t)ram;
+    } else {
+        mem.hdr.nregions = 2;
+        mem.regs[0].guest_phys_addr = 0;
+        mem.regs[0].memory_size = 0xc0000000ULL;
+        mem.regs[0].userspace_addr = (uint64_t)(uintptr_t)ram;
+        mem.regs[1].guest_phys_addr = 0x100000000ULL;
+        mem.regs[1].memory_size = mem_size - 0xc0000000ULL;
+        mem.regs[1].userspace_addr = (uint64_t)(uintptr_t)(ram + 0xc0000000ULL);
+    }
+    if (ioctl(vfd, VHOST_SET_MEM_TABLE, &mem) < 0) { close(vfd); return -1; }
+
+    uint64_t descs[2]  = { rx_desc, tx_desc };
+    uint64_t avails[2] = { rx_avail, tx_avail };
+    uint64_t useds[2]  = { rx_used, tx_used };
+    uint16_t sizes[2]  = { rx_size, tx_size };
+    for (uint32_t q = 0; q < 2; q++) {
+        uint64_t da = gpa_to_hva(ram, mem_size, descs[q]);
+        uint64_t aa = gpa_to_hva(ram, mem_size, avails[q]);
+        uint64_t ua = gpa_to_hva(ram, mem_size, useds[q]);
+        if (!da || !aa || !ua) { close(vfd); return -1; }
+        struct vhost_vring_state num = { .index = q, .num = sizes[q] };
+        struct vhost_vring_state base = { .index = q, .num = 0 };
+        struct vhost_vring_addr addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.index = q;
+        addr.desc_user_addr = da;
+        addr.avail_user_addr = aa;
+        addr.used_user_addr = ua;
+        int32_t fds[2] = { -1, -1 };
+        if (ioctl(vfd, VHOST_SET_VRING_NUM, &num) < 0 ||
+            ioctl(vfd, VHOST_SET_VRING_BASE, &base) < 0 ||
+            ioctl(vfd, VHOST_SET_VRING_ADDR, &addr) < 0 ||
+            bhv_vhost_create_vring_fds(vm_fd, mmio_gpa, q, irq, fds) < 0) {
+            close(vfd);
+            return -1;
+        }
+        struct vhost_vring_file kick = { .index = q, .fd = fds[0] };
+        struct vhost_vring_file call = { .index = q, .fd = fds[1] };
+        struct vhost_vring_file backend = { .index = q, .fd = tap_fd };
+        if (ioctl(vfd, VHOST_SET_VRING_KICK, &kick) < 0 ||
+            ioctl(vfd, VHOST_SET_VRING_CALL, &call) < 0 ||
+            ioctl(vfd, VHOST_NET_SET_BACKEND, &backend) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            close(vfd);
+            return -1;
+        }
+    }
+    return (int32_t)vfd;
 }

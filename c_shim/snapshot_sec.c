@@ -267,51 +267,32 @@ int32_t bhv_snapshot_load_state_file(const char *path) {
     g_loaded_state = NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    // Zero-alloc: reuse pre-allocated static buffer (eliminates 80KiB calloc/free + page faults!)
-    bhv_vm_state_blob_t *blob = &g_static_state;
+    off_t fsz = lseek(fd, 0, SEEK_END);
     size_t hdr_sz = offsetof(bhv_vm_state_blob_t, vcpus);
-    uint8_t *p = (uint8_t *)blob;
-    size_t rem = hdr_sz;
-    while (rem > 0) {
-        ssize_t n = read(fd, p, rem);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        p += n;
-        rem -= (size_t)n;
-    }
-    if (blob->magic != BHV_STATE_MAGIC || blob->num_vcpus == 0 || blob->num_vcpus > BHV_MAX_SNAP_VCPUS) {
+    if (fsz < (off_t)hdr_sz) {
         close(fd);
         return -1;
     }
-    size_t vcpu_sz = (size_t)blob->num_vcpus * sizeof(bhv_vcpu_blob_t);
-    p = (uint8_t *)blob->vcpus;
-    rem = vcpu_sz;
-    while (rem > 0) {
-        ssize_t n = read(fd, p, rem);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        p += n;
-        rem -= (size_t)n;
-    }
-    p = (uint8_t *)blob->virtio_slots;
-    rem = sizeof(blob->virtio_slots);
-    while (rem > 0) {
-        ssize_t n = read(fd, p, rem);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        p += n;
-        rem -= (size_t)n;
-    }
+    // Zero-copy mmap of state.bin instead of 3x read() syscalls
+    void *mapped = mmap(NULL, (size_t)fsz, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
+    if (mapped == MAP_FAILED) return -1;
+    const uint8_t *src = (const uint8_t *)mapped;
+    bhv_vm_state_blob_t *blob = &g_static_state;
+    memcpy(blob, src, hdr_sz);
+    if (blob->magic != BHV_STATE_MAGIC || blob->num_vcpus == 0 || blob->num_vcpus > BHV_MAX_SNAP_VCPUS) {
+        munmap(mapped, (size_t)fsz);
+        return -1;
+    }
+    size_t vcpu_sz = (size_t)blob->num_vcpus * sizeof(bhv_vcpu_blob_t);
+    size_t slot_sz = sizeof(blob->virtio_slots);
+    if ((size_t)fsz < hdr_sz + vcpu_sz + slot_sz) {
+        munmap(mapped, (size_t)fsz);
+        return -1;
+    }
+    memcpy(blob->vcpus, src + hdr_sz, vcpu_sz);
+    memcpy(blob->virtio_slots, src + hdr_sz + vcpu_sz, slot_sz);
+    munmap(mapped, (size_t)fsz);
     if (blob->cpuid_nent > 0 && blob->cpuid_nent <= BHV_MAX_SNAP_CPUID) {
         bhv_kvm_prime_cached_cpuid(blob->cpuid_entries, blob->cpuid_nent);
     }

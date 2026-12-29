@@ -153,7 +153,7 @@ priv fn emit_com1_aml(mem: GuestMem, pos: u64) -> u64 needs { std.Unsafe, KvmShi
     p
 }
 
-pub fn write_acpi_tables(mem: GuestMem, num_vcpus: u32, num_mmio_devs: u32) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
+pub fn write_acpi_tables(mem: GuestMem, num_vcpus: u32, max_vcpus: u32, num_mmio_devs: u32) -> () needs { std.Unsafe, KvmShim } fails { MemError } {
     // 1. DSDT at ACPI_DSDT_GPA with Scope(_SB_) containing COM1 (52B) + Virtio-MMIO devices (61B each)
     let dsdt_aml_len = 7u32 + 52u32 + num_mmio_devs * 61u32
     let dsdt_len = 36u32 + dsdt_aml_len
@@ -190,20 +190,22 @@ pub fn write_acpi_tables(mem: GuestMem, num_vcpus: u32, num_mmio_devs: u32) -> (
     mem.write_u64_le(ACPI_FADT_GPA + 140u64, ACPI_DSDT_GPA)?
     mem.write_u8(ACPI_FADT_GPA + 9u64, acpi_checksum(mem, ACPI_FADT_GPA, fadt_len.to_u64()))?
 
-    // 3. MADT ("APIC") at ACPI_MADT_GPA
-    let madt_len = 44u32 + num_vcpus * 8u32 + 12u32 + 10u32
+    // 3. MADT ("APIC") at ACPI_MADT_GPA (advertise max_vcpus; APs >= num_vcpus marked Online Capable = bit 1)
+    let total_cpus = if max_vcpus > num_vcpus { max_vcpus } else { num_vcpus }
+    let madt_len = 44u32 + total_cpus * 8u32 + 12u32 + 10u32
     write_sdt_header(mem, ACPI_MADT_GPA, "APIC", madt_len, 4u8)?
     mem.write_u32_le(ACPI_MADT_GPA + 36u64, LAPIC_ADDR)?
     mem.write_u32_le(ACPI_MADT_GPA + 40u64, 1u32)?
 
     let pos = ACPI_MADT_GPA + 44u64
     let cpu = 0u32
-    while cpu < num_vcpus {
+    while cpu < total_cpus {
         mem.write_u8(pos + 0u64, 0u8)?
         mem.write_u8(pos + 1u64, 8u8)?
         mem.write_u8(pos + 2u64, cpu.to_u8())?
         mem.write_u8(pos + 3u64, cpu.to_u8())?
-        mem.write_u32_le(pos + 4u64, 1u32)?
+        let lapic_flags = if cpu < num_vcpus { 1u32 } else { 2u32 }
+        mem.write_u32_le(pos + 4u64, lapic_flags)?
         pos += 8u64
         cpu += 1u32
     }

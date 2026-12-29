@@ -122,3 +122,103 @@ test "VirtioConsole (hvc0) and VirtioNet (TAP) expose valid Virtio-MMIO v2 IDs a
     assert net.mmio_read(VIRTIO_MMIO_CONFIG_BASE + 6u64, 2u64) == 1u64 // LINK_UP
 }
 
+test "VirtioNet RX poller and TX zero-copy writev round-trip packets over socketpair" {
+    provide { KvmShim } {
+        let sv = [-1i32; 2]
+        assert KvmShim.socketpair_nb(mut sv) == 0i32
+        defer KvmShim.close(sv[0u64])
+        defer KvmShim.close(sv[1u64])
+
+        let .Some(ram) = KvmShim.mmap_anon(65536u64) else { assert false; return }
+        defer KvmShim.munmap(ram, 65536u64)
+        let mem = GuestMem { base: ram, size: 65536u64 }
+
+        let mac = [0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+        let net = VirtioNet.from_fd(sv[0u64], "tap-test", mac, 11u32)
+
+        // Wire RX queue (vq 0): desc=0x1000, avail=0x2000, used=0x3000, buf=0x4000
+        net.q_rx.desc_gpa = 0x1000u64
+        net.q_rx.avail_gpa = 0x2000u64
+        net.q_rx.used_gpa = 0x3000u64
+        net.q_rx.size = 16u16
+        net.q_rx.ready = true
+
+        // Post 1 writable RX descriptor at index 0 -> GPA 0x4000, len 256
+        KvmShim.ptr_write_u64_le(ram, 0x1000u64, 0x4000u64)
+        KvmShim.ptr_write_u32_le(ram, 0x1008u64, 256u32)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x100cu64, VRING_DESC_F_WRITE)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x2004u64, 0u16)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x2002u64, 1u16)
+
+        // Inject packet from peer (sv[1]) and poll RX into guest RAM
+        let rx_pkt = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        assert KvmShim.fd_write_all(sv[1u64], rx_pkt, 16u64) == 16i64
+        assert net.poll_rx(-1i32, mem) == 1u32
+        assert KvmShim.atomic_load_u16_acq_at(ram, 0x3002u64) == 1u16
+        assert KvmShim.ptr_read_u32_le(ram, 0x3008u64) == 16u32
+        assert KvmShim.ptr_read_u8(ram, 0x400cu64) == 0xdeu8
+        assert KvmShim.ptr_read_u8(ram, 0x400fu64) == 0xefu8
+
+        // Wire TX queue (vq 1): desc=0x5000, avail=0x6000, used=0x7000, buf=0x4000
+        net.q_tx.desc_gpa = 0x5000u64
+        net.q_tx.avail_gpa = 0x6000u64
+        net.q_tx.used_gpa = 0x7000u64
+        net.q_tx.size = 16u16
+        net.q_tx.ready = true
+        KvmShim.ptr_write_u64_le(ram, 0x5000u64, 0x4000u64)
+        KvmShim.ptr_write_u32_le(ram, 0x5008u64, 16u32)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x500cu64, 0u16)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x6004u64, 0u16)
+        KvmShim.atomic_store_u16_rel_at(ram, 0x6002u64, 1u16)
+
+        // Kick TX queue via MMIO_QUEUE_NOTIFY = 1 and verify peer receives exact bytes
+        net.mmio_write(-1i32, mem, VIRTIO_MMIO_QUEUE_NOTIFY, 1u32)
+        let got = [0u8; 32]
+        assert KvmShim.fd_read_nb(sv[1u64], mut got, 32u64) == 16i64
+        assert got[12u64] == 0xdeu8 && got[15u64] == 0xefu8
+    }
+}
+
+test "Qcow2Image v3 parses header, reads sparse zeros, and round-trips cross-cluster writes" {
+    provide { KvmShim } {
+        let fd = KvmShim.open_backing_memfile(c"/tmp/bhv-test-qcow2.img", 131072u64) catch { _ => -1i32 }
+        assert fd >= 0i32
+        defer KvmShim.close(fd)
+
+        // Write a minimal valid QCOW2 v3 header (cluster_bits=16 -> 64KiB clusters, size=4MiB, l1_size=1, l1_off=65536)
+        let hdr = [0u8; 72]
+        hdr[0u64] = 0x51u8; hdr[1u64] = 0x46u8; hdr[2u64] = 0x49u8; hdr[3u64] = 0xfbu8 // QFI\xfb
+        hdr[7u64] = 3u8   // version = 3
+        hdr[23u64] = 16u8 // cluster_bits = 16 (64 KiB)
+        hdr[29u64] = 0x40u8 // size = 0x00400000 = 4 MiB
+        hdr[39u64] = 1u8  // l1_size = 1
+        hdr[45u64] = 0x01u8 // l1_table_offset = 0x00010000 (64 KiB)
+        assert KvmShim.pwrite_buf(fd, hdr, 72u64, 0u64) == 72i64
+
+        let .Some(q) = Qcow2Image.probe(fd) else { assert false; return }
+        assert q.version == 3u32
+        assert q.cluster_size == 65536u64
+        assert q.size == 4194304u64
+
+        // Unallocated cluster reads as all zeros
+        let zbuf = [0xffu8; 16]
+        assert q.read_at(1000u64, mut zbuf, 16u64)
+        assert zbuf[0u64] == 0u8 && zbuf[15u64] == 0u8
+
+        // Cross-cluster write spanning boundary at 65536 (offset 65530..65542)
+        let payload = [0x42u8, 0x4cu8, 0x4fu8, 0x4fu8, 0x44u8, 0x2du8, 0x51u8, 0x43u8, 0x4fu8, 0x57u8, 0x32u8, 0x21u8]
+        assert q.write_at(65530u64, payload, 12u64)
+        let back = [0u8; 12]
+        assert q.read_at(65530u64, mut back, 12u64)
+        assert back[0u64] == 0x42u8 && back[5u64] == 0x2du8 && back[6u64] == 0x51u8 && back[11u64] == 0x21u8
+
+        // Verify live vCPU hotplug desired/max state transitions
+        KvmShim.vcpu_signals_init(1u32)
+        KvmShim.vcpu_set_desired(1u32, 4u32)
+        assert KvmShim.vcpu_get_desired() == 1u32
+        assert KvmShim.vcpu_get_max() == 4u32
+        KvmShim.vcpu_set_desired(3u32, 4u32)
+        assert KvmShim.vcpu_get_desired() == 3u32
+    }
+}
+

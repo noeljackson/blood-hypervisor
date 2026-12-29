@@ -20,6 +20,7 @@ pub struct VirtioNet {
     pub q_rx: VirtQueue,
     pub q_tx: VirtQueue,
     pub tap_fd: i32,
+    pub vhost_fd: i32,
     pub tap_name: str,
     pub mac: [u8; 6],
 }
@@ -39,6 +40,7 @@ pub fn VirtioNet.from_fd(tap_fd: i32, tap_name: str, mac: [u8; 6], irq: u32) -> 
         q_rx: VirtQueue.new(256u16),
         q_tx: VirtQueue.new(256u16),
         tap_fd,
+        vhost_fd: -1i32,
         tap_name: tap_name.clone(),
         mac,
     }
@@ -83,9 +85,63 @@ pub fn VirtioNet.mmio_write(
     let notify = n.mmio.write_reg(off, val, mut qs)
     n.q_rx = qs[0u64]
     n.q_tx = qs[1u64]
-    if notify is .Some(qidx) && qidx == 1u32 {
+    if off == VIRTIO_MMIO_QUEUE_READY && val != 0u32 && n.q_rx.ready && n.q_tx.ready
+        && n.vhost_fd < 0i32 && vm_fd >= 0i32 && n.tap_fd >= 0i32
+    {
+        let slot = (n.mmio.irq - VIRTIO_MMIO_BASE_IRQ).to_u64()
+        let mmio_gpa = VIRTIO_MMIO_BASE_GPA + slot * VIRTIO_MMIO_STRIDE
+        let vfd = KvmShim.vhost_net_attach(
+            vm_fd, n.tap_fd, mem.base, mem.size, mmio_gpa, n.mmio.irq,
+            n.q_rx.desc_gpa, n.q_rx.avail_gpa, n.q_rx.used_gpa, n.q_rx.size,
+            n.q_tx.desc_gpa, n.q_tx.avail_gpa, n.q_tx.used_gpa, n.q_tx.size,
+        )
+        if vfd >= 0i32 {
+            n.vhost_fd = vfd
+        }
+    }
+    if notify is .Some(qidx) && qidx == 1u32 && n.vhost_fd < 0i32 {
         n.process_tx(vm_fd, mem)
     }
+}
+
+pub fn VirtioNet.poll_rx(mut n: VirtioNet, vm_fd: i32, mem: GuestMem) -> u32 needs { KvmShim } {
+    if n.vhost_fd >= 0i32 || n.tap_fd < 0i32 || !n.q_rx.ready { return 0u32 }
+    let delivered = 0u32
+    let pkt = [0u8; 2048]
+    loop {
+        let .Some(head) = n.q_rx.pop_avail(mem) else { break }
+        let nr = KvmShim.fd_read_nb(n.tap_fd, mut pkt, 2048u64)
+        if nr <= 0i64 {
+            // Rewind next_avail since no packet was ready
+            n.q_rx.next_avail = n.q_rx.next_avail.wrapping_sub(1u16)
+            break
+        }
+        let total = nr.to_u64()
+        let copied = 0u64
+        let cur_idx = head
+        let steps = 0u32
+        while copied < total && steps < 64u32 {
+            let .Some(d) = n.q_rx.read_desc(mem, cur_idx) else { break }
+            if (d.flags & VRING_DESC_F_WRITE) != 0u16 && d.len > 0u32 {
+                let rem = total - copied
+                let chunk = if d.len.to_u64() < rem { d.len.to_u64() } else { rem }
+                if KvmShim.test_gpa_checked(d.addr, chunk, mem.size) == 0i32 {
+                    let off = if d.addr >= 0x100000000u64 { d.addr - 0x40000000u64 } else { d.addr }
+                    KvmShim.memcpy_to_guest_at(mem.base, off, pkt[copied .. copied + chunk], chunk)
+                    copied += chunk
+                }
+            }
+            if (d.flags & VRING_DESC_F_NEXT) == 0u16 { break }
+            cur_idx = d.next
+            steps += 1u32
+        }
+        n.q_rx.push_used(mem, head, copied.to_u32())
+        delivered += 1u32
+    }
+    if delivered > 0u32 && vm_fd >= 0i32 {
+        n.mmio.raise_irq(vm_fd)
+    }
+    delivered
 }
 
 priv fn VirtioNet.process_tx(mut n: VirtioNet, vm_fd: i32, mem: GuestMem) needs { KvmShim } {
