@@ -72,6 +72,7 @@ pub fn fuzz_blood_run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, Kvm
 
             // 3. Fuzz ACTUAL Blood VirtioVsock TX & MMIO state machine (30,000 mutated vsock packets)
             let vs = VirtioVsock {
+                slot: 0u32,
                 mmio: VirtioMmioState.new(VIRTIO_ID_VSOCK, 6u32, 0u64),
                 q_rx: VirtQueue.new(16u16),
                 q_tx: VirtQueue.new(16u16),
@@ -80,6 +81,7 @@ pub fn fuzz_blood_run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, Kvm
                 socket_path: "/tmp/nonexistent_fuzz_vsock.sock",
                 id: "fuzz-vsock",
                 listen_fd: -1i32,
+                tx_kick_fd: -1i32,
                 next_host_port: 10000u32,
                 conns: Vec.new(),
                 rx_pending: Vec.new(),

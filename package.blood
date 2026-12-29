@@ -60,6 +60,7 @@ Package {
             "bhv_unix_connect_nb",
             "bhv_fd_read_nb",
             "bhv_fd_write_all",
+            "bhv_fd_writev_guest",
             "bhv_unix_send_with_fd",
             "bhv_unix_recv_exact",
             "bhv_vhost_create_vring_fds",

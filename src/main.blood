@@ -636,8 +636,9 @@ priv fn run_vm(mut cfg: CliConfig) -> () needs { std.sys.Fs, std.sys.Stdio, std.
     }
     let has_vsock = false
     if cfg.vsock is .Some(vs_spec) {
-        let irq = VIRTIO_MMIO_BASE_IRQ + mmio_bus.total_slots().to_u32()
-        let vs = VirtioVsock.open(vs_spec, irq)?
+        let slot = mmio_bus.total_slots().to_u32()
+        let irq = VIRTIO_MMIO_BASE_IRQ + slot
+        let vs = VirtioVsock.open(vs_spec, slot, irq)?
         mmio_bus.vsock = .Some(move vs)
         has_vsock = true
     }

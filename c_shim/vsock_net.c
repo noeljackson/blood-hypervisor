@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -79,7 +80,65 @@ int32_t bhv_unix_connect_nb(const char *path) {
     }
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int bufsz = 1024 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
     return (int32_t)fd;
+}
+
+// Zero-copy vectored writev() directly from guest RAM (overflow-safe + MMIO-hole rejecting)
+int64_t bhv_fd_writev_guest(
+    int32_t fd, const uint8_t *ram, uint64_t mem_size,
+    const uint64_t *gpas, const uint32_t *lens, uint32_t count
+) {
+    if (count == 0) return 0;
+    if (count > 64) count = 64;
+    struct iovec iov[64];
+    uint32_t niov = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t gpa = gpas[i];
+        uint64_t len = (uint64_t)lens[i];
+        if (len == 0) continue;
+        if (len > mem_size || gpa > UINT64_MAX - len) return -1;
+        if (gpa >= 0xc0000000ULL && gpa < 0x100000000ULL) return -1;
+        if (gpa < 0xc0000000ULL && gpa + len > 0xc0000000ULL) return -1;
+        uint64_t off = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
+        if (off > mem_size || len > mem_size - off) return -1;
+        const uint8_t *base = ram + off;
+        if (niov > 0 && ((const uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len) == base) {
+            iov[niov - 1].iov_len += (size_t)len;
+        } else {
+            iov[niov].iov_base = (void *)base;
+            iov[niov].iov_len = (size_t)len;
+            niov++;
+        }
+    }
+    if (niov == 0) return 0;
+    uint64_t sent = 0;
+    uint32_t idx = 0;
+    while (idx < niov) {
+        ssize_t n = writev(fd, &iov[idx], (int)(niov - idx));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                if (poll(&pfd, 1, 50) <= 0) return (sent > 0) ? (int64_t)sent : -1;
+                continue;
+            }
+            return (sent > 0) ? (int64_t)sent : -1;
+        }
+        sent += (uint64_t)n;
+        uint64_t adv = (uint64_t)n;
+        while (idx < niov && adv >= iov[idx].iov_len) {
+            adv -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < niov && adv > 0) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + adv;
+            iov[idx].iov_len -= (size_t)adv;
+        }
+    }
+    return (int64_t)sent;
 }
 
 // Returns >0 bytes read, 0 on EOF, -1 on EAGAIN/EWOULDBLOCK, -2 on error

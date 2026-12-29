@@ -636,6 +636,16 @@ int32_t bhv_snapshot_write_memory(int32_t vm_fd, int32_t memfd, const uint8_t *r
     return 0;
 }
 
+// Async prefetch of hot low-RAM (ACPI/page tables) + kernel text working set (~6 MiB)
+// so vCPUs hit fewer minor page faults after CoW restore without blocking restore latency.
+static void bhv_prefault_hot_working_set(uint8_t *ram, uint64_t ram_size) {
+    if (!ram || ram_size < 0x200000ULL) return;
+    (void)madvise(ram, 0x200000ULL, MADV_WILLNEED);
+    if (ram_size >= 0x1400000ULL) {
+        (void)madvise(ram + 0x1000000ULL, 0x400000ULL, MADV_WILLNEED);
+    }
+}
+
 void *bhv_snapshot_mmap_memory_cow(const char *path, uint64_t ram_size) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
@@ -644,6 +654,7 @@ void *bhv_snapshot_mmap_memory_cow(const char *path, uint64_t ram_size) {
     if (p == MAP_FAILED) return NULL;
     madvise(p, (size_t)ram_size, MADV_HUGEPAGE);
     madvise(p, (size_t)ram_size, MADV_DONTDUMP);
+    bhv_prefault_hot_working_set((uint8_t *)p, ram_size);
     return p;
 }
 
@@ -747,6 +758,8 @@ int32_t bhv_seccomp_install_blk_thread(void) {
         ALLOW_SYSCALL(SYS_poll),
         ALLOW_SYSCALL(SYS_read),
         ALLOW_SYSCALL(SYS_write),
+        ALLOW_SYSCALL(SYS_writev),
+        ALLOW_SYSCALL(SYS_readv),
         ALLOW_SYSCALL(SYS_preadv),
         ALLOW_SYSCALL(SYS_pwritev),
         ALLOW_SYSCALL(SYS_fdatasync),
@@ -823,11 +836,14 @@ int32_t bhv_seccomp_install(void) {
         // Core I/O & KVM ioctls
         ALLOW_SYSCALL(SYS_read),
         ALLOW_SYSCALL(SYS_write),
+        ALLOW_SYSCALL(SYS_writev),
+        ALLOW_SYSCALL(SYS_readv),
         ALLOW_SYSCALL(SYS_pread64),
         ALLOW_SYSCALL(SYS_pwrite64),
         ALLOW_SYSCALL(SYS_preadv),
         ALLOW_SYSCALL(SYS_pwritev),
         ALLOW_SYSCALL(SYS_io_uring_setup),
+        ALLOW_SYSCALL(SYS_io_uring_register),
         ALLOW_SYSCALL(SYS_io_uring_enter),
         ALLOW_SYSCALL(SYS_ioctl),
         ALLOW_SYSCALL(SYS_openat),
@@ -946,6 +962,7 @@ int32_t bhv_prewarm_restore_now(
     close(fd);
     if (p == MAP_FAILED) return -1;
     madvise(p, (size_t)ram_size, MADV_DONTDUMP);
+    bhv_prefault_hot_working_set((uint8_t *)p, ram_size);
 
     int32_t n = bhv_snapshot_load_state_file(state_path);
     if (n <= 0 || (uint32_t)n > num_vcpus) return -1;

@@ -39,6 +39,7 @@ typedef struct {
     _Atomic uint32_t irq_status;
     // Batched io_uring submission ring (zero external liburing dependency)
     int32_t uring_fd;
+    uint32_t uring_fixed_file;
     uint32_t sq_mask;
     uint32_t cq_mask;
     uint32_t *sq_tail;
@@ -146,8 +147,9 @@ int32_t bhv_blk_fast_activate(
     b->used_gpa = used_gpa;
     b->qsize = qsize;
     b->uring_fd = -1;
+    b->uring_fixed_file = 0;
     b->uring_pending = 0;
-    // Try to initialize a 128-entry io_uring ring for batched high-QD async writes
+    // Try to initialize a 128-entry io_uring ring with registered fixed disk FD
     struct io_uring_params up;
     memset(&up, 0, sizeof(up));
     int ufd = (int)syscall(SYS_io_uring_setup, BHV_URING_ENTRIES, &up);
@@ -159,6 +161,11 @@ int32_t bhv_blk_fast_activate(
         void *sqes = mmap(NULL, up.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ufd, IORING_OFF_SQES);
         if (sq_ptr != MAP_FAILED && sqes != MAP_FAILED) {
             b->uring_fd = ufd;
+            // Register disk_fd as fixed file index 0 to skip fget/fput atomics per I/O
+            int32_t reg_fd = disk_fd;
+            if (syscall(SYS_io_uring_register, ufd, IORING_REGISTER_FILES, &reg_fd, 1) == 0) {
+                b->uring_fixed_file = 1;
+            }
             b->sq_mask = *(uint32_t *)((uint8_t *)sq_ptr + up.sq_off.ring_mask);
             b->cq_mask = *(uint32_t *)((uint8_t *)sq_ptr + up.cq_off.ring_mask);
             b->sq_tail = (uint32_t *)((uint8_t *)sq_ptr + up.sq_off.tail);
@@ -263,7 +270,12 @@ int32_t bhv_blk_do_io(
             struct io_uring_sqe *sqe = &b->sqes[idx];
             memset(sqe, 0, sizeof(*sqe));
             sqe->opcode = IORING_OP_WRITEV;
-            sqe->fd = b->disk_fd;
+            if (b->uring_fixed_file) {
+                sqe->flags = IOSQE_FIXED_FILE;
+                sqe->fd = 0;
+            } else {
+                sqe->fd = b->disk_fd;
+            }
             sqe->off = file_off;
             sqe->addr = (uint64_t)(uintptr_t)b->batch_iovs[slot_idx];
             sqe->len = niov;
